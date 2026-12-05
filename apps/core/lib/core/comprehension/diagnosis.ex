@@ -58,11 +58,50 @@ defmodule Core.Comprehension.Diagnosis do
         if(is_map(reported_feedback) and Map.has_key?(feedback, :applied?),
           do: Map.get(feedback, :applied?) == true, else: :not_observed),
       repair_hint: repair_hint(degraded?, reasons),
-      curiosity_gap_gate: gap_gate(si, summary, degraded?)
+      curiosity_gap_gate: gap_gate(si, summary, degraded?),
+      stimulus: stimulus(si, summary)
     }
   end
 
   def assess(_), do: %{}
+
+  # These dimensions are independent of lexical coverage. In particular, a
+  # zero unresolved-token count is not evidence of sentence comprehension.
+  defp stimulus(si, summary) do
+    meaning = map_or_empty(Map.get(si, :sentence_meaning))
+    proposition = map_or_empty(Map.get(meaning, :proposition))
+    resolution = map_or_empty(Map.get(si, :reference_resolution))
+    status = observed_status(meaning, @meaning_statuses)
+    gaps = Map.get(meaning, :unresolved)
+    gap_count = if is_list(gaps), do: count(gaps), else: nil
+
+    %{
+      version: 1,
+      interpretation:
+        case status do
+          :not_yet_interpreted -> :no_interpretation
+          :provisional -> :provisional_only
+          :structurally_interpreted ->
+            if is_integer(gap_count) and gap_count > 0,
+              do: :structure_with_open_slots,
+              else: :structure_reported
+          _ -> :not_observed
+        end,
+      open_slot_count: gap_count,
+      topic_anchor_count: observed_count(Map.get(summary, :recognized_topics)),
+      reference_status: observed_status(resolution, [:unique, :corroborated, :ambiguous]),
+      reference_candidate_count: observed_count(Map.get(resolution, :candidates)),
+      proposition_status:
+        observed_status(proposition, [:user_reported_unverified, :question_not_assertion],
+          :epistemic_status)
+    }
+  end
+
+  defp map_or_empty(%{} = value), do: value
+  defp map_or_empty(_), do: %{}
+
+  defp observed_count(values) when is_list(values), do: count(values)
+  defp observed_count(_), do: nil
 
   defp repair_hint(false, _), do: :not_indicated
   defp repair_hint(true, reasons) do

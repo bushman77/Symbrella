@@ -124,6 +124,16 @@ defmodule SymbrellaWeb.Components.Brain.CognitiveTracePanel do
   defp count_label(n) when is_integer(n), do: Integer.to_string(n)
   defp count_label(_), do: "not observed"
 
+  defp interpretation_label(:no_interpretation), do: "No sentence interpretation established"
+  defp interpretation_label(:provisional_only), do: "Provisional interpretation only"
+  defp interpretation_label(:structure_with_open_slots), do: "Structure with unresolved semantic slots"
+  defp interpretation_label(:structure_reported), do: "Structure reported; understanding not certified"
+  defp interpretation_label(_), do: "Not observed"
+
+  defp proposition_label(:user_reported_unverified), do: "Speaker report — not independently verified"
+  defp proposition_label(:question_not_assertion), do: "Question — not an assertion"
+  defp proposition_label(_), do: "Not observed"
+
   attr :trace, :any, default: nil
   attr :traces, :list, default: []
 
@@ -264,6 +274,42 @@ defmodule SymbrellaWeb.Components.Brain.CognitiveTracePanel do
             <dd data-diagnosis-field="integration-status">{@diagnosis.integration_status}</dd>
           </div>
         </dl>
+        <section :if={is_map(Map.get(@diagnosis, :stimulus))}
+          id="atlas-stimulus-understanding" class="mt-4 rounded-lg border border-zinc-700 p-3">
+          <h5 class="font-semibold text-cyan-200">Stimulus interpretation</h5>
+          <p class="mt-1 text-xs text-zinc-300">
+            Lexical coverage is not sentence understanding. Missing evidence is
+            not a negative finding; topic anchors are not verified concepts.
+          </p>
+          <dl class="mt-3 grid gap-3 text-sm sm:grid-cols-2">
+            <div>
+              <dt class="text-xs text-zinc-400">Interpretation outcome</dt>
+              <dd data-stimulus-field="interpretation">
+                {interpretation_label(Map.get(@diagnosis.stimulus, :interpretation))}
+              </dd>
+            </div>
+            <div>
+              <dt class="text-xs text-zinc-400">Explicit unresolved semantic slots</dt>
+              <dd>{count_label(Map.get(@diagnosis.stimulus, :open_slot_count))}</dd>
+            </div>
+            <div>
+              <dt class="text-xs text-zinc-400">Recognized topic anchors</dt>
+              <dd>{count_label(Map.get(@diagnosis.stimulus, :topic_anchor_count))}</dd>
+            </div>
+            <div>
+              <dt class="text-xs text-zinc-400">Reference arbitration</dt>
+              <dd>{Map.get(@diagnosis.stimulus, :reference_status, :not_observed)}</dd>
+            </div>
+            <div>
+              <dt class="text-xs text-zinc-400">Reference candidates</dt>
+              <dd>{count_label(Map.get(@diagnosis.stimulus, :reference_candidate_count))}</dd>
+            </div>
+            <div>
+              <dt class="text-xs text-zinc-400">Proposition evidence</dt>
+              <dd>{proposition_label(Map.get(@diagnosis.stimulus, :proposition_status))}</dd>
+            </div>
+          </dl>
+        </section>
         <div class="mt-4 space-y-2 border-t border-zinc-800 pt-3 text-xs">
           <p data-diagnosis-field="feedback">
             ATL-to-LIFG feedback: {@diagnosis.feedback_mode} ·

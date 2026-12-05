@@ -179,6 +179,7 @@ defmodule SymbrellaWeb.CognitiveTraceStore do
       |> Map.merge(numeric(raw, [
         :choice_count, :unresolved_content_count, :verified_lexical_count
       ]))
+      |> Map.merge(stimulus_evidence(Map.get(raw, :stimulus)))
     else
       base
     end
@@ -323,6 +324,30 @@ defmodule SymbrellaWeb.CognitiveTraceStore do
   end
 
   defp evidence_for(_, _), do: %{}
+
+  # Revalidate the small nested contract at the global observer boundary.
+  # Missing receipts remain missing; never copy arbitrary maps or user text.
+  defp stimulus_evidence(%{version: 1} = raw) do
+    receipt = %{
+      version: 1,
+      interpretation:
+        allow_atom(Map.get(raw, :interpretation),
+          [:no_interpretation, :provisional_only, :structure_with_open_slots,
+           :structure_reported], :not_observed),
+      reference_status:
+        allow_atom(Map.get(raw, :reference_status),
+          [:unique, :corroborated, :ambiguous], :not_observed),
+      proposition_status:
+        allow_atom(Map.get(raw, :proposition_status),
+          [:user_reported_unverified, :question_not_assertion], :not_observed)
+    }
+
+    %{stimulus: Map.merge(receipt, numeric(raw, [
+      :open_slot_count, :topic_anchor_count, :reference_candidate_count
+    ]))}
+  end
+
+  defp stimulus_evidence(_), do: %{}
 
   defp bounded_statuses(items) when is_list(items) do
     items

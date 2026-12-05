@@ -193,4 +193,27 @@ defmodule SymbrellaWeb.Components.Brain.CognitiveTracePanelTest do
     assert html =~ ~s(id="atlas-trace-steps")
     refute html =~ ~s(data-edge-kind="beam")
   end
+  test "selected trace exposes interpretation gaps independently of lexical counts" do
+    diagnosis = Map.merge(@diagnosis, %{unresolved_content_count: 0,
+      stimulus: %{version: 1, interpretation: :no_interpretation,
+        topic_anchor_count: 0, reference_status: :ambiguous,
+        reference_candidate_count: 2, proposition_status: :user_reported_unverified}})
+
+    trace = Map.update!(@trace, :events, fn events ->
+      Enum.map(events, fn
+        %{stage: :comprehension_summary} = event -> %{event | evidence: diagnosis}
+        event -> event
+      end)
+    end)
+
+    html = render_component(&CognitiveTracePanel.panel/1, traces: [trace], trace: trace)
+    assert html =~ ~s(id="atlas-stimulus-understanding")
+    assert html =~ "No sentence interpretation established"
+    assert html =~ "Lexical coverage is not sentence understanding"
+    assert html =~ "not independently verified"
+
+    legacy = render_component(&CognitiveTracePanel.panel/1, traces: [@trace], trace: @trace)
+    refute legacy =~ ~s(id="atlas-stimulus-understanding")
+  end
+
 end

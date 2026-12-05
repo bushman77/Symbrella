@@ -202,4 +202,39 @@ defmodule Core.Comprehension.DiagnosisTest do
       assert (Diagnosis.assess(si).curiosity_gap_gate == :eligible_for_review) == real
     end
   end
+  test "zero lexical gaps do not establish stimulus understanding" do
+    si = %{
+      comprehension: %{degraded?: false, reasons: [], recognized_topics: [],
+        stats: %{total: 4, unresolved_content: 0}},
+      sentence_meaning: %{status: :not_yet_interpreted, sentence: "PRIVATE"},
+      reference_resolution: %{status: :ambiguous, candidates: [%{target: "PRIVATE"}]}
+    }
+
+    diagnosis = Diagnosis.assess(si)
+    assert diagnosis.unresolved_content_count == 0
+    assert diagnosis.stimulus.interpretation == :no_interpretation
+    assert diagnosis.stimulus.open_slot_count == nil
+    assert diagnosis.stimulus.topic_anchor_count == 0
+    assert diagnosis.stimulus.reference_status == :ambiguous
+    assert diagnosis.stimulus.reference_candidate_count == 1
+    refute inspect(diagnosis.stimulus) =~ "PRIVATE"
+  end
+
+  test "open semantic slots and speaker-report provenance remain separate" do
+    si = %{
+      comprehension: %{recognized_topics: ["PRIVATE"]},
+      sentence_meaning: %{status: :structurally_interpreted,
+        unresolved: [:actor_referent],
+        proposition: %{epistemic_status: :user_reported_unverified, content: "PRIVATE"}}
+    }
+
+    receipt = Diagnosis.assess(si).stimulus
+    assert receipt.interpretation == :structure_with_open_slots
+    assert receipt.open_slot_count == 1
+    assert receipt.topic_anchor_count == 1
+    assert receipt.proposition_status == :user_reported_unverified
+    assert receipt.reference_status == :not_observed
+    refute inspect(receipt) =~ "PRIVATE"
+  end
+
 end

@@ -255,4 +255,25 @@ defmodule SymbrellaWeb.CognitiveTraceStoreTest do
 
     assert [%{evidence: %{available: false, planners: []}}] = trace.events
   end
+  test "stimulus receipt is versioned, bounded and stripped of private fields" do
+    raw = %{reasons: [], stimulus: %{version: 1, interpretation: :no_interpretation,
+      reference_status: :ambiguous, proposition_status: "PRIVATE",
+      topic_anchor_count: 0, open_slot_count: -1,
+      reference_candidate_count: 2, sentence: "PRIVATE"}}
+
+    {_, trace} = record(state(), "turn-abc123", :comprehension_summary, :ok, 100, raw)
+    receipt = List.last(trace.events).evidence.stimulus
+    assert receipt.interpretation == :no_interpretation
+    assert receipt.reference_status == :ambiguous
+    assert receipt.proposition_status == :not_observed
+    assert receipt.topic_anchor_count == 0
+    assert receipt.reference_candidate_count == 2
+    refute Map.has_key?(receipt, :open_slot_count)
+    refute inspect(receipt) =~ "PRIVATE"
+
+    {_, legacy} = record(state(), "turn-abc124", :comprehension_summary, :ok, 100,
+      %{reasons: [], stimulus: %{version: 2}})
+    refute Map.has_key?(List.last(legacy.events).evidence, :stimulus)
+  end
+
 end
