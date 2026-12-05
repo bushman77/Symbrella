@@ -121,10 +121,18 @@ defmodule Core.Response.Meta do
        :typed_cross_turn_join_verified?, :referent_verified?,
        :temporal_report_order_verified?, :actual_event_order_verified?,
        :exact_dictionary_sense_verified?]))
+    |> maybe_put_report_source(reflection)
     |> maybe_put_social_components(reflection)
   end
 
   defp maybe_put_symbolic_realization(summary, _), do: summary
+
+  defp maybe_put_report_source(summary, %{provenance: :speaker_report, source_turn_sha256: digest})
+       when is_binary(digest) and byte_size(digest) == 64 do
+    if Regex.match?(~r/\A[a-f0-9]{64}\z/, digest),
+      do: Map.put(summary, :source_turn_sha256, digest), else: summary
+  end
+  defp maybe_put_report_source(summary, _), do: summary
 
   # Preserve only the two closed, validated P-008 social-act sequences.
   # Arbitrary component lists from a reflection never cross into Explain.

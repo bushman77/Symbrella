@@ -178,6 +178,7 @@ defmodule Core.Response.Attach do
       symbolic_frame: si_get(si, :symbolic_frame),
       episodic_candidates: si_get(si, :episodic_candidates),
       source: si_get(si, :source),
+      experience_origin: si_get(si, :experience_origin),
       discourse_reference: si_get(si, :discourse_reference),
       selected_action: si_get(si, :selected_action),
       action_candidates: si_get(si, :action_candidates),

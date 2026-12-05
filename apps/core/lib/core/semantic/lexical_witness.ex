@@ -252,7 +252,8 @@ defmodule Core.Semantic.LexicalWitness do
     end)
   end
 
-  defp attested_pos?(si, surface, pos) do
+  @doc "Whether an active dictionary cell attests this surface and grammatical role."
+  def attested_pos?(si, surface, pos) when is_binary(surface) and is_binary(pos) do
     word = clean(surface)
 
     si

@@ -32,7 +32,8 @@ defmodule Core.Response.SemanticStrategy do
   def select(%{sentence: sentence, source: source} = si)
       when is_binary(sentence) and byte_size(sentence) <= 2048 and
              source in [:user, :prod, :test] do
-    definition_strategy(si, sentence) ||
+    reported_location_strategy(si) ||
+      definition_strategy(si, sentence) ||
       sentence_meaning_strategy(si) ||
       social_strategy(si) ||
       provisional_strategy(si) ||
@@ -59,6 +60,13 @@ defmodule Core.Response.SemanticStrategy do
     if Map.get(si, :sentence) == text and select(si) == plan do
       result =
         case realizer do
+          :reported_location ->
+            report = plan.report
+            reply = "You said #{report.subject_surface} is in #{report.container}."
+            {:ok, reply, %{status: :symbolic_realized, provenance: :speaker_report,
+              source_turn_sha256: report.source_turn_sha256, semantic_verified?: false,
+              factual_claims?: false, llm_called?: false}}
+
           :symbolic_generation ->
             SymbolicGeneration.generate(text, features, decision, si)
 
@@ -87,6 +95,23 @@ defmodule Core.Response.SemanticStrategy do
   end
 
   def realize(_, _, _, _, _), do: :not_applicable
+
+  defp reported_location_strategy(%{experience_origin: :user_turn, session_id: session,
+         wm_context: %{turn_sha256: digest, reported_location: %{subject: noun,
+           relation: :in, source: :speaker_report, factual_authority?: false} = report} = context} = si) do
+    with ^digest <- :crypto.hash(:sha256, si.sentence) |> Base.encode16(case: :lower),
+         ^context <- Core.Brain.WM.Comprehension.admitted_context(session),
+         {:ok, %{operation: op, target: %{lemma: ^noun}} = frame}
+           when op in [:report_location, :locate_entity] <- ProvisionalInterpretation.verified(si),
+         true <- op == :locate_entity or Map.get(frame, :reported_location) == report do
+      operation = if op == :report_location, do: :acknowledge_location, else: :answer_location
+      plan(operation, :direct_relation, :eligible, :reported_location, :speaker_report,
+        %{report: report, factual_authority?: false})
+    else
+      _ -> nil
+    end
+  end
+  defp reported_location_strategy(_), do: nil
 
   defp definition_strategy(si, sentence) do
     case FrameUnifier.verified(si, sentence) do

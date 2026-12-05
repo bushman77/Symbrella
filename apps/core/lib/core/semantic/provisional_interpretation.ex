@@ -1,9 +1,10 @@
 defmodule Core.Semantic.ProvisionalInterpretation do
   @moduledoc """
-  Read-only, non-factual hypotheses about bounded question/fragment surfaces.
+  Read-only hypotheses about bounded questions, fragments and speaker reports.
   Never verifies a sense, binds a referent, asserts a location, or writes memory.
   """
   alias Core.Pipeline.Trace
+  alias Core.Semantic.LexicalWitness
 
   @lexeme ~r/\A[\p{L}][\p{L}\p{M}'-]{0,39}\z/u
 
@@ -33,7 +34,7 @@ defmodule Core.Semantic.ProvisionalInterpretation do
         if established?(Map.get(si, :sentence_meaning)) do
           nil
         else
-          lexical_gap_statement(si) ||
+          containment_statement(si) || lexical_gap_statement(si) ||
             case original_words(si) do
             {:ok, ["where", "is", article, noun]}
             when article in ["the", "a", "an"] ->
@@ -60,6 +61,35 @@ defmodule Core.Semantic.ProvisionalInterpretation do
     end
   end
   def detect(_), do: nil
+
+  # A report describes the speaker's words. Dictionary POS witnesses support
+  # the grammatical slots even when competing senses prevent a lexical winner.
+  defp containment_statement(%{sentence: text, experience_origin: :user_turn,
+                               source: source} = si) when source in [:prod, :user] do
+    with true <- Core.Semantic.AssertionBoundary.admissible?(text, :spatial_v1),
+         {:ok, [article, subject, "is", "in", det | description]} <- original_words(si, 7),
+         true <- article in ~w(the a an) and det in ~w(the a an),
+         true <- length(description) in 1..2,
+         true <- LexicalWitness.attested_pos?(si, subject, "noun"),
+         true <- LexicalWitness.attested_pos?(si, List.last(description), "noun"),
+         true <- length(description) == 1 or
+                   LexicalWitness.attested_pos?(si, hd(description), "adjective") do
+      subject_surface = article <> " " <> subject
+      frame = make(si, :report_location, :statement, subject, subject_surface, nil,
+        [:original_surface, :attested_nominal_roles, :copular_containment],
+        [:referent_binding, :independent_verification])
+
+      Map.put(frame, :reported_location, %{
+        subject: subject, subject_surface: subject_surface, relation: :in,
+        container: Enum.join([det | description], " "), source: :speaker_report,
+        source_turn_sha256: :crypto.hash(:sha256, text) |> Base.encode16(case: :lower),
+        factual_authority?: false
+      })
+    else
+      _ -> nil
+    end
+  end
+  defp containment_statement(_), do: nil
 
   # Recompose a *missing role*, not a lexical sense or an event. Three
   # independent layers must agree on the original utterance: a fingerprinted
@@ -277,7 +307,7 @@ defmodule Core.Semantic.ProvisionalInterpretation do
     if found?, do: :noun_pos_attested, else: :not_verified
   end
 
-  defp original_words(si) do
+  defp original_words(si, limit \\ 5) do
     sentence = Map.get(si, :sentence)
     tokens = Map.get(si, :tokens)
     if is_binary(sentence) and byte_size(sentence) <= 180 and
@@ -298,7 +328,7 @@ defmodule Core.Semantic.ProvisionalInterpretation do
         |> String.trim()
         |> String.downcase()
         |> String.split(~r/\s+/u, trim: true)
-      if length(words) in 1..5 and
+      if length(words) in 1..limit and
            indexes == Enum.to_list(0..(length(words) - 1)) and
            words == surface and
            Enum.all?(words, &(is_binary(&1) and Regex.match?(@lexeme, &1))) do

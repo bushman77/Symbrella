@@ -190,6 +190,13 @@ defmodule Core.Brain.WM.Comprehension do
       end
     provisional_topic = get_in(provisional || %{}, [:target, :lemma])
     provisional_reference = provisional_context(provisional, prev, field(si, :session_id))
+    location = reported_location(si, provisional, prev)
+    provisional_reference =
+      if is_map(location) and provisional_reference.operation == :locate_entity do
+        %{provisional_reference | missing: List.delete(provisional_reference.missing, :location)}
+      else
+        provisional_reference
+      end
     year = followup_year(sentence)
     previous_topic = field(prev, :topic)
     previous_subtopic = field(prev, :subtopic)
@@ -248,6 +255,7 @@ defmodule Core.Brain.WM.Comprehension do
 
     current_entities =
       cond do
+        match?(%{operation: :report_location}, provisional) -> [provisional.target.surface]
         explicit_entities != [] -> explicit_entities
         projected_entities != [] -> projected_entities
         is_map(nominal_focus) -> [nominal_focus.surface]
@@ -266,7 +274,7 @@ defmodule Core.Brain.WM.Comprehension do
     entities = if current_entities == [], do: inherited, else: current_entities
 
     relation =
-      field(event, :relation) || field(projected, :relation) ||
+      field(location, :relation) || field(event, :relation) || field(projected, :relation) ||
         if(inherited != [] and Regex.match?(~r/\bpopulations?\b/iu, sentence),
           do: :population, else: nil)
 
@@ -289,6 +297,7 @@ defmodule Core.Brain.WM.Comprehension do
       entities: entities,
       nominal_focus: nominal_focus,
       relation: relation,
+      reported_location: location,
       requested_relation: field(provisional_reference, :requested_relation),
       provisional_interpretation: provisional_reference,
       event_roles: event_roles,
@@ -309,6 +318,21 @@ defmodule Core.Brain.WM.Comprehension do
       updated_at_ms: System.system_time(:millisecond)
     }
   end
+
+  defp reported_location(_, %{operation: :report_location, reported_location: report}, _),
+    do: report
+
+  # Resolve an immediate definite question only from the actual admitted
+  # statement. A caller-supplied context or an old copy cannot supply a report.
+  defp reported_location(%{experience_origin: :user_turn, session_id: session, source: source},
+         %{operation: :locate_entity, target: %{lemma: noun, surface: surface}},
+         %{turn_sha256: digest, reported_location: %{subject: noun, source_turn_sha256: digest,
+             relation: :in, source: :speaker_report, factual_authority?: false} = report} = prev)
+       when source in [:prod, :user] and is_binary(session) and session != "" do
+    if surface == "the " <> noun and admitted_context(session) == prev, do: report
+  end
+
+  defp reported_location(_, _, _), do: nil
 
   # Only an independently replayed current-turn nominal proof can introduce
   # a new discourse referent. Preserve descriptive properties, not a claimed
