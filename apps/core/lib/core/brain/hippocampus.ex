@@ -33,6 +33,7 @@ defmodule Core.Brain.Hippocampus do
   defp episode_meta(%{} = si) do
     %{}
     |> put_if_present(:sentence, Map.get(si, :sentence))
+    |> put_if_present(:comprehension_outcome, comprehension_outcome(si))
     |> put_if_present(:intent, Map.get(si, :intent))
     |> put_if_present(:keyword, Map.get(si, :keyword))
     |> put_if_present(:confidence, Map.get(si, :confidence))
@@ -44,6 +45,15 @@ defmodule Core.Brain.Hippocampus do
     |> put_if_present(:response_text, Map.get(si, :response_text))
     |> put_if_present(:response_tone, Map.get(si, :response_tone))
     |> put_if_present(:response_meta, Map.get(si, :response_meta))
+  end
+
+  # Reported outcome, not a verified success label.
+  defp comprehension_outcome(si) do
+    case Map.get(si, :sentence_meaning) do
+      %{status: status} when status in
+          [:not_yet_interpreted, :provisional, :structurally_interpreted] -> status
+      _ -> :not_observed
+    end
   end
 
   defp put_if_present(map, _key, nil), do: map

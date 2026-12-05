@@ -16,6 +16,7 @@ defmodule SymbrellaWeb.Components.Brain.CognitiveTracePanel do
     phase_2_context: "2 · Context and WM recall",
     phase_3_lexical: "3 · Lexical candidates",
     phase_4_grammar: "4 · Syntax and lexical competition",
+    hippocampus_recall: "Hippocampus · Pre-LIFG recall",
     lifg_selection: "LIFG · Lexical selection",
     atl_integration: "ATL · Semantic integration",
     phase_5_semantics: "5 · Semantic composition",
@@ -42,6 +43,16 @@ defmodule SymbrellaWeb.Components.Brain.CognitiveTracePanel do
       {:understood, value} -> "understood: #{value}"
       {:uncertain, value} -> "uncertain: #{value}"
       {:unresolved, value} -> "unresolved: #{value}"
+      {:status, value} -> "surface recall shadow: #{value}"
+      {:legacy_attached_count, value} -> "legacy episodes attached: #{value}"
+      {:cue_count, value} -> "surface cue count: #{value}"
+      {:matching_episode_count, value} -> "surface-only episode matches: #{value}"
+      {:shadow_candidate_count, value} -> "shadow candidates (not admitted): #{value}"
+      {:prior_uninterpreted_count, value} -> "prior uninterpreted: #{value}"
+      {:prior_provisional_count, value} -> "prior provisional: #{value}"
+      {:prior_structure_count, value} -> "prior structure reported: #{value}"
+      {:prior_unknown_count, value} -> "prior outcome unknown: #{value}"
+      {:live_influence, :not_applied} -> "new surface evidence not applied to live cognition"
       {:choices, value} -> "LIFG choices: #{value}"
       {:slate_present, value} -> "ATL slate present: #{value}"
       {:speech_act, value} -> "speech act: #{value}"

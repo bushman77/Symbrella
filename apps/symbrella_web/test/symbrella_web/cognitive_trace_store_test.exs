@@ -276,4 +276,19 @@ defmodule SymbrellaWeb.CognitiveTraceStoreTest do
     refute Map.has_key?(List.last(legacy.events).evidence, :stimulus)
   end
 
+
+  test "pre-LIFG recall trace exposes bounded shadow counts but no memory payload" do
+    raw = %{version: 1, status: :hit, legacy_attached_count: 0,
+      shadow_candidate_count: 1, prior_unknown_count: 1, cue_count: -1,
+      session_id: "PRIVATE", episode: "PRIVATE", live_influence: :applied}
+    {_, trace} = record(state(), "turn-abc125", :hippocampus_recall, :ok, 100, raw)
+    [event] = trace.events
+    assert event.region == :hippocampus
+    assert event.evidence.status == :hit
+    assert event.evidence.shadow_candidate_count == 1
+    assert event.evidence.live_influence == :not_applied
+    refute Map.has_key?(event.evidence, :cue_count)
+    refute inspect(event.evidence) =~ "PRIVATE"
+  end
+
 end

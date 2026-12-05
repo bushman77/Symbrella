@@ -593,6 +593,20 @@ defmodule Brain.Hippocampus do
     evidence = Map.get(si, :evidence, %{}) || %{}
     si2 = Map.put(si, :evidence, Map.put(evidence, :episodes, episodes))
 
+    si2 =
+      if Map.get(opts, :surface_shadow) == true do
+        receipt =
+          Brain.Hippocampus.SurfaceRecall.observe(
+            Map.get(si, :sentence), Map.get(si, :session_id),
+            state.window, length(episodes)
+          )
+          |> Brain.Hippocampus.SurfaceRecall.receipt()
+
+        Map.put(si2, :hippocampal_recall_shadow, receipt)
+      else
+        si2
+      end
+
     {:reply, si2, state}
   end
 

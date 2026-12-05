@@ -206,7 +206,7 @@ defmodule Core do
     |> StateDump.capture(:relation_edges)
     |> Core.Pipeline.Evidence.drop_empty()
     |> StateDump.capture(:evidence)
-    |> Core.Brain.Episodes.attach(opts)
+    |> CognitiveTrace.step(:hippocampus_recall, &Core.Brain.Episodes.attach(&1, opts))
     |> StateDump.capture(:episodes)
     |> Core.Pipeline.Perception.run(opts)
     |> StateDump.capture(:perception)

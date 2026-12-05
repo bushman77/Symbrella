@@ -20,7 +20,7 @@ defmodule SymbrellaWeb.CognitiveTraceStore do
   @stages [
     :turn, :chat_route,
     :phase_1_input, :phase_2_context, :phase_3_lexical,
-    :phase_4_grammar, :lifg_selection, :atl_integration,
+    :phase_4_grammar, :hippocampus_recall, :lifg_selection, :atl_integration,
     :phase_5_semantics, :phase_6_comprehension,
     :comprehension_summary, :speech_act_binding,
     :phase_7_planning, :prefrontal_control, :action_selection,
@@ -117,6 +117,7 @@ defmodule SymbrellaWeb.CognitiveTraceStore do
   defp region_for(:lifg_selection), do: :lifg
   defp region_for(:atl_integration), do: :atl
   defp region_for(:prefrontal_control), do: :prefrontal
+  defp region_for(:hippocampus_recall), do: :hippocampus
   defp region_for(:hippocampus_persist), do: :hippocampus
   defp region_for(_), do: nil
 
@@ -138,6 +139,9 @@ defmodule SymbrellaWeb.CognitiveTraceStore do
     :not_degraded, :needs_uncertainty, :needs_unresolved_content,
     :needs_session, :needs_user_origin, :needs_input, :eligible_for_review
   ]
+
+  defp evidence_for(:hippocampus_recall, %{} = raw),
+    do: Brain.Hippocampus.SurfaceRecall.receipt(raw)
 
   defp evidence_for(:lifg_selection, %{} = raw), do: numeric(raw, [:choices])
   defp evidence_for(:comprehension_summary, %{} = raw) do

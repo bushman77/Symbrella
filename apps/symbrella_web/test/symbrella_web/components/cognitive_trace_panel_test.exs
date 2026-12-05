@@ -216,4 +216,17 @@ defmodule SymbrellaWeb.Components.Brain.CognitiveTracePanelTest do
     refute legacy =~ ~s(id="atlas-stimulus-understanding")
   end
 
+
+  test "selected trace shows the surface shadow result and its non-admission boundary" do
+    recall = %{stage: :hippocampus_recall, status: :ok, region: :hippocampus,
+      duration_us: 1000, at_ms: 1050, evidence: %{version: 1, status: :hit,
+      legacy_attached_count: 0, shadow_candidate_count: 1, live_influence: :not_applied}}
+    traced = Map.update!(@trace, :events, &List.insert_at(&1, 1, recall))
+    html = render_component(&CognitiveTracePanel.panel/1, traces: [traced], trace: traced)
+    assert html =~ "Hippocampus · Pre-LIFG recall"
+    assert html =~ "surface recall shadow: hit"
+    assert html =~ "shadow candidates (not admitted): 1"
+    assert html =~ "new surface evidence not applied to live cognition"
+  end
+
 end

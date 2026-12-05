@@ -15,6 +15,7 @@ defmodule Core.CognitiveTrace do
     lifg_selection: :lifg,
     atl_integration: :atl,
     prefrontal_control: :prefrontal,
+    hippocampus_recall: :hippocampus,
     hippocampus_persist: :hippocampus
   }
 
@@ -108,6 +109,9 @@ defmodule Core.CognitiveTrace do
 
   defp evidence(stage, result) when is_map(result) do
     case stage do
+      :hippocampus_recall ->
+        Brain.Hippocampus.SurfaceRecall.receipt(Map.get(result, :hippocampal_recall_shadow))
+
       :lifg_selection ->
         %{choices: count(Map.get(result, :lifg_choices))}
 

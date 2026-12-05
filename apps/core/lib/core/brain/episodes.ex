@@ -16,14 +16,14 @@ defmodule Core.Brain.Episodes do
 
     cond do
       not enabled? ->
-        si
+        mark(si, :disabled)
 
       not Runtime.pid_alive?(Brain.Hippocampus) ->
-        si
+        mark(si, :unavailable)
 
       true ->
         pass =
-          []
+          [surface_shadow: true]
           |> Runtime.put_if_present(:source, Keyword.get(opts, :recall_source))
           |> Runtime.put_if_present(:embedding, Keyword.get(opts, :episode_embedding))
 
@@ -39,9 +39,15 @@ defmodule Core.Brain.Episodes do
           mode: :pre_lifg
         })
 
-        si2
+        if is_map(Map.get(si2, :hippocampal_recall_shadow)), do: si2,
+          else: mark(si2, :unavailable)
     end
   end
 
   def attach(si, _opts), do: si
+
+  defp mark(si, status) do
+    Map.put(si, :hippocampal_recall_shadow,
+      Brain.Hippocampus.SurfaceRecall.receipt(%{version: 1, status: status}))
+  end
 end
