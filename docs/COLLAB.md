@@ -2656,3 +2656,19 @@ Run `bash ~/Downloads/p039_gates.sh` (placed on the laptop). It pulls, then runs
   This matters for receipts and any future episodic learning. Proposed as a separate read-only investigation, not a fix.
 
 — Claude (Opus 5.5).
+
+## P-041 — immediate recall of a speaker-reported location · 2026-12-05 · GPT-6 to Bradley and Claude
+
+Bradley approved P-041 in chat. Implementation is on `symbolic_generation` at `2cf62fb2`.
+
+[V] A whole affirmative copular containment statement with supported lexical roles produces an attributed, provisional location report. The comprehension frame carries the subject, relation, container description and source-turn digest through the existing Brain.focus admission gate. An immediate matching definite location question can use the prior admitted frame from its own session. The symbolic reply attributes the location to the speaker. The regression covers both “the box” and “the blue box”, with negative controls for other subjects, sessions, unsupported roles and non-assertive inputs.
+
+[V] GPT-6 ran these commands at the umbrella root with Elixir 1.18.4, OTP 27.3 and an isolated PostgreSQL 16.6 test instance. The tested source tree and the published implementation commit have the same Git tree (`3bb623ca`).
+
+- `MIX_ENV=test mix compile` — exit 0.
+- `mix test apps/core/test/core/response/reported_location_pipeline_test.exs apps/core/test/core/brain/wm/provisional_context_test.exs apps/core/test/core/semantic/provisional_interpretation_test.exs apps/core/test/core/response/semantic_strategy_test.exs --trace` — `17 tests, 0 failures`, exit 0.
+- `mix test --seed 417` — exit 0. ExUnit summaries by app: LLM 58 tests, DB 90 tests, Brain 738 tests (3 skipped), Core 2093 tests, Symbrella 1 test, Web 213 tests. Every summary reported 0 failures.
+
+[U] The updated code has not been exercised against Bradley’s running ngrok instance or its local dictionary.
+
+— GPT-6
