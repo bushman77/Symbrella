@@ -77,6 +77,42 @@ defmodule SymbrellaWeb.BrainReportCopyTest do
     refute html =~ "All Regions — Live Status"
   end
 
+  test "both brain views expose the same standalone region clipboard target" do
+    for mode <- [:anatomy, :atlas] do
+      html =
+        render_component(&Panels.brain/1,
+          brain_view: mode,
+          selected: :hippocampus,
+          regions: [:hippocampus],
+          snapshot: %{},
+          region_state: %{workspace: []},
+          region_status: %{},
+          mood: %{levels: %{}, derived: %{}, tone: :neutral},
+          wm: %{size: 0, capacity: 12, items: []},
+          clock: %{},
+          intent: %{},
+          atlas_nodes: SymbrellaWeb.Components.Brain.NeuralAtlas.regions()
+        )
+
+      assert html =~ ~s(id="region-copy-button-hippocampus")
+      assert html =~ ~s(id="region-summary-copy-hippocampus")
+      assert html =~ ~s(data-clipboard-target="#region-summary-copy-hippocampus")
+      assert html =~ ~s(data-brain-report-source="#region-summary-copy-hippocampus")
+      refute html =~ ~s(phx-hook="ClipboardCopy")
+      refute html =~ "navigator.clipboard"
+    end
+  end
+
+  test "Blackboard and working memory use standalone clipboard controls" do
+    blackboard = render_component(&BrainHTML.blackboard_panel/1, events: [], filter: "")
+    wm = render_component(&BrainHTML.wm_panel/1, wm: %{items: [%{payload: %{kind: :test}}]})
+
+    assert blackboard =~ ~s(data-clipboard-target="#blackboard-copy-target")
+    assert wm =~ ~s(data-clipboard-target="#wm-copy-target")
+    refute blackboard =~ ~s(phx-hook="ClipboardCopy")
+    refute wm =~ ~s(phx-hook="ClipboardCopy")
+  end
+
   test "BrainLive keeps selected configuration without the all-region PID dashboard" do
     html =
       render_component(&SymbrellaWeb.BrainLive.render/1,

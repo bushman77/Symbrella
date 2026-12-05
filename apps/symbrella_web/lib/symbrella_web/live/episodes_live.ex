@@ -171,8 +171,8 @@ defmodule SymbrellaWeb.EpisodesLive do
                     <button
                       id={"episode-copy-button-#{episode.id}"}
                       type="button"
-                      phx-hook="ClipboardCopy"
                       data-clipboard-target={"##{copy_target_id}"}
+                      data-clipboard-title="Episode JSON"
                       title="Copy episode JSON"
                       class="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-white/10 bg-white/[0.04] px-2.5 py-1.5 text-xs font-medium text-zinc-300 transition hover:border-cyan-300/40 hover:bg-cyan-400/10 hover:text-cyan-100 focus:outline-none focus:ring-2 focus:ring-cyan-300 focus:ring-offset-2 focus:ring-offset-zinc-900"
                     >

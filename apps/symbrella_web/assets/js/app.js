@@ -83,37 +83,7 @@ Hooks.ScrollOnEvent = {
   }
 }
 
-// --- add to your Hooks object ---
-Hooks.ClipboardCopy = {
-  mounted() {
-    this.onClick = async () => {
-      const selector = this.el.dataset.clipboardTarget
-      const target = selector ? document.querySelector(selector) : null
-      const text = target?.innerText?.trim() || target?.textContent?.trim() || ""
-      if (!text) return
-
-      const original = this.el.textContent
-      try {
-        await navigator.clipboard.writeText(text)
-        this.el.textContent = "Copied!"
-      } catch (_) {
-        this.el.textContent = "Copy failed"
-      }
-      this.el.disabled = true
-      clearTimeout(this.feedbackTimer)
-      this.feedbackTimer = setTimeout(() => {
-        this.el.textContent = original
-        this.el.disabled = false
-      }, 1200)
-    }
-    this.el.addEventListener("click", this.onClick)
-  },
-  destroyed() {
-    this.el.removeEventListener("click", this.onClick)
-    clearTimeout(this.feedbackTimer)
-  }
-}
-
+// Diagnostic clipboard controls use the standalone brain_report_copy.js asset.
 
 /* ───────────────────── CSS size vars for header/footer ──────────────────── */
 function makeSizer(varName, fallbackPx) {

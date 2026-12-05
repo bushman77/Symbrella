@@ -385,8 +385,8 @@ defmodule SymbrellaWeb.BrainHTML do
           <button
             id={@copy_button_id}
             type="button"
-            phx-hook="ClipboardCopy"
             data-clipboard-target={"##{@copy_target_id}"}
+            data-clipboard-title="Blackboard feed"
             class="inline-flex items-center gap-1.5 rounded-md border border-gray-200 dark:border-gray-700 px-2.5 py-1 text-xs hover:bg-white dark:hover:bg-neutral-900 disabled:opacity-60"
             aria-label="Copy blackboard feed"
             title="Copy blackboard feed"
@@ -746,8 +746,8 @@ defmodule SymbrellaWeb.BrainHTML do
           <button
             id={@copy_button_id}
             type="button"
-            phx-hook="ClipboardCopy"
             data-clipboard-target={"##{@copy_target_id}"}
+            data-clipboard-title="Working memory"
             class="inline-flex items-center gap-2 rounded-lg border border-zinc-300 px-2.5 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-800"
             aria-label="Copy working memory"
             title="Copy working memory"
