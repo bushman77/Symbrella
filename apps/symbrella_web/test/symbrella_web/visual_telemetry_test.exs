@@ -56,6 +56,29 @@ defmodule SymbrellaWeb.VisualTelemetryTest do
     assert html =~ "0.543100"
   end
 
+  test "retains historical failure category and bounded rolling summary without raw history" do
+    baseline = %{window_limit: 60, sample_count: 4, span_ms: 30_000,
+      method: :opencv_v1, newest_analyzed_at_ms: 1_261,
+      change: %{count: 3, min: 0.01, max: 0.03, mean: 0.02, stddev: 0.008}}
+    status = fixture() |> Map.merge(%{
+      failure_count: 1, consecutive_successes: 2,
+      last_failure: %{occurred_at_ms: 900, reason: {:snapshot_write, "private/path"}},
+      sensory_baseline: baseline
+    })
+    snapshot = VisualTelemetry.project(status, 2_000)
+    assert snapshot.last_error_at_ms == nil
+    assert snapshot.last_failure_at_ms == 900
+    assert snapshot.last_failure_reason == :snapshot_write
+    assert snapshot.consecutive_successes == 2
+    assert snapshot.sensory_baseline.change.mean == 0.02
+    refute inspect(snapshot) =~ "private/path"
+    assert VisualTelemetry.project(status, 800).sensory_baseline == nil
+    assert VisualTelemetry.project(status, 800).last_failure_at_ms == nil
+    payload = Modal.explain_payload_for(%{id: "rolling", text: "Hello", visual_context: snapshot})
+    visual = Enum.find(payload.sections, &(&1.key == :visual_sensory_context))
+    assert Enum.any?(visual.items, &(&1.label == "Rolling change mean" and &1.body == "0.020000"))
+  end
+
   test "legacy explanations have an explicit missing history label" do
     payload = Modal.explain_payload_for(%{id: "old", text: "Hello"})
     refute Enum.any?(payload.sections, &(&1.key == :visual_sensory_context))

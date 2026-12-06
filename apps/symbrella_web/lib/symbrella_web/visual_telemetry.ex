@@ -36,6 +36,10 @@ defmodule SymbrellaWeb.VisualTelemetry do
       failure_count: count(status[:failure_count]),
       dropped_count: count(status[:dropped_count]),
       last_error_at_ms: number(get(status[:last_error], :occurred_at_ms)),
+      last_failure_at_ms: historical_failure_at(status[:last_failure], at_ms),
+      last_failure_reason: historical_failure_reason(status[:last_failure], at_ms),
+      consecutive_successes: count(status[:consecutive_successes]),
+      sensory_baseline: baseline_at(status[:sensory_baseline], at_ms),
       used_in_response: false
     }
 
@@ -105,7 +109,19 @@ defmodule SymbrellaWeb.VisualTelemetry do
       {"Observations processed", snapshot[:processed_count]},
       {"Processing failures", snapshot[:failure_count]},
       {"Dropped observations", snapshot[:dropped_count]},
-      {"Last processing error UTC", utc(snapshot[:last_error_at_ms])},
+      {"Current processing error UTC", utc(snapshot[:last_error_at_ms])},
+      {"Last historical failure UTC", utc(snapshot[:last_failure_at_ms])},
+      {"Last historical failure category", snapshot[:last_failure_reason]},
+      {"Consecutive successful analyses (since last failure)", snapshot[:consecutive_successes]},
+      {"Rolling sensory window capacity", get(snapshot[:sensory_baseline], :window_limit)},
+      {"Retained successful measurements", get(snapshot[:sensory_baseline], :sample_count)},
+      {"Rolling window observed span (ms)", get(snapshot[:sensory_baseline], :span_ms)},
+      {"Rolling change sampling method", get(snapshot[:sensory_baseline], :method)},
+      {"Valid comparable change measurements", get(get(snapshot[:sensory_baseline], :change), :count)},
+      {"Rolling change minimum", get(get(snapshot[:sensory_baseline], :change), :min)},
+      {"Rolling change maximum", get(get(snapshot[:sensory_baseline], :change), :max)},
+      {"Rolling change mean", get(get(snapshot[:sensory_baseline], :change), :mean)},
+      {"Rolling change population standard deviation", get(get(snapshot[:sensory_baseline], :change), :stddev)},
       {"Frame ID", snapshot[:frame_id]},
       {"Frame observed UTC", utc(snapshot[:observed_at_ms])},
       {"Analysis completed UTC", utc(snapshot[:analyzed_at_ms])},
@@ -149,6 +165,43 @@ defmodule SymbrellaWeb.VisualTelemetry do
       items: Enum.map(rows(snapshot), fn {label, body} -> %{label: label, body: body} end) ++
         [%{label: "Used in response reasoning", body: "No"}]
     }
+  end
+
+  # Do not attribute statistics or failure details from after message receipt.
+  # Keep only fixed-shape scalar summaries, never frame buffers or histories.
+  defp baseline_at(%{newest_analyzed_at_ms: analyzed} = baseline, at_ms)
+       when is_nil(analyzed) or (is_integer(analyzed) and analyzed <= at_ms) do
+    %{
+      window_limit: count(baseline[:window_limit]),
+      sample_count: count(baseline[:sample_count]),
+      span_ms: count(baseline[:span_ms]),
+      method: if(baseline[:method] in [:opencv_v1, :grayscale_8x8], do: baseline[:method], else: nil),
+      change: %{
+        count: count(get(baseline[:change], :count)),
+        min: fraction(get(baseline[:change], :min)),
+        max: fraction(get(baseline[:change], :max)),
+        mean: fraction(get(baseline[:change], :mean)),
+        stddev: fraction(get(baseline[:change], :stddev))
+      }
+    }
+  end
+
+  defp baseline_at(_, _), do: nil
+
+  defp historical_failure_at(%{occurred_at_ms: time}, at_ms)
+       when is_integer(time) and time <= at_ms, do: time
+  defp historical_failure_at(_, _), do: nil
+
+  defp historical_failure_reason(failure, at_ms) do
+    if historical_failure_at(failure, at_ms) do
+      # Never put arbitrary sampler error strings, paths, or nested data in
+      # chat diagnostics. Expose the error category only.
+      case get(failure, :reason) do
+        reason when is_atom(reason) -> reason
+        {category, _} when is_atom(category) -> category
+        _ -> :unclassified
+      end
+    end
   end
 
   defp max_age_ms do

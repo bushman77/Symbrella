@@ -30,6 +30,9 @@ defmodule Brain.Visual.Cortex do
             failure_count: 0,
             last_features: nil,
             last_error: nil,
+            last_failure: nil,
+            consecutive_successes: 0,
+            sensory_history: [],
             last_grid: nil
 
   @doc "Starts a supervised visual cortex; :name can be nil for isolated tests."
@@ -100,7 +103,10 @@ defmodule Brain.Visual.Cortex do
        failure_count: state.failure_count,
        dropped_count: :atomics.get(state.gate, 2),
        last_features: state.last_features,
-       last_error: state.last_error
+       last_error: state.last_error,
+       last_failure: state.last_failure,
+       consecutive_successes: state.consecutive_successes,
+       sensory_baseline: Brain.Visual.Baseline.summarize(state.sensory_history)
      }, state}
   end
 
@@ -231,6 +237,8 @@ defmodule Brain.Visual.Cortex do
        count: state.count + 1,
        last_features: features,
        last_error: nil,
+       consecutive_successes: state.consecutive_successes + 1,
+       sensory_history: Brain.Visual.Baseline.append(state.sensory_history, features),
        last_method: method,
        last_grid: grid}}
   end
@@ -262,7 +270,9 @@ defmodule Brain.Visual.Cortex do
 
     %{state |
       failure_count: state.failure_count + 1,
-      last_error: error}
+      last_error: error,
+      last_failure: Map.delete(error, :frame_path),
+      consecutive_successes: 0}
   end
 
   defp safely_sample(sampler, path) do
