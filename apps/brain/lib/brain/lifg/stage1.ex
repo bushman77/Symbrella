@@ -148,6 +148,9 @@ defmodule Brain.LIFG.Stage1 do
 
       si1 = stamp_slates(si1, frame)
       buckets = buckets_from_si(si1, tokens)
+      # All fallback and backfill sources have already been merged here.
+      {si1, buckets} = Brain.LIFG.CandidatePruning.prune(si1, buckets,
+        Keyword.get(lifg_opts, :structural_pruning_plan, []))
       # 2) Effective knobs
       weights =
         Application.get_env(:brain, :lifg_stage1_weights, @default_weights)

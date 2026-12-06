@@ -77,6 +77,7 @@ defmodule Core.SemanticInput do
                 :fuzzy_text,
                 :reference_resolution,
                 :sense_candidates,
+                :candidate_pruning,
                 :sentence_competition,
                 :role_competition,
                 :lexical_focus,
@@ -250,6 +251,7 @@ defmodule Core.SemanticInput do
           },
 
           # LIFG
+          candidate_pruning: map() | nil,
           lifg_opts: keyword() | nil,
           lifg_choices: list() | nil,
           semantic_choices: list() | nil,
@@ -353,6 +355,7 @@ defmodule Core.SemanticInput do
             episodic_candidates: [],
             lifg_feedback: nil,
             sense_candidates: %{},
+            candidate_pruning: nil,
             lifg_opts: nil,
             lifg_choices: nil,
             semantic_choices: nil,

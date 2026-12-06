@@ -25,7 +25,15 @@ defmodule Core.LIFG.Attach do
   @spec run_and_attach(map(), keyword()) :: map()
   def run_and_attach(%{tokens: tokens} = si, lifg_opts) when is_list(tokens) do
     # Pass intent bias downstream (non-breaking; ignored if unused)
-    lifg_opts2 = Keyword.put(lifg_opts, :intent_bias, Map.get(si, :intent_bias, %{}))
+    # P-058 remains an opt-in experiment. Recompute constraints before
+    # virtual MWE tokens are added. A sync pMTG rerun is not yet compatible.
+    enabled? = Keyword.get(lifg_opts, :structural_pruning?, false) == true
+    pmtg_mode = Keyword.get(lifg_opts, :pmtg_mode, Application.get_env(:brain, :pmtg_mode, :boost))
+    constraints = if enabled? and pmtg_mode != :rerun,
+      do: Core.Syntax.CandidatePruning.plan(si), else: []
+    lifg_opts2 = lifg_opts
+      |> Keyword.put(:intent_bias, Map.get(si, :intent_bias, %{}))
+      |> Keyword.put(:structural_pruning_plan, constraints)
 
     {lifg_input, virtual_mwes} = Core.MWE.LIFGBridge.prepare(si, lifg_opts)
 
@@ -157,6 +165,15 @@ defmodule Core.LIFG.Attach do
                   do: scores, else: nil),
               score: score2
             }
+            |> then(fn choice ->
+              pruning = Map.get(si_after, :candidate_pruning) || %{}
+              if Enum.any?(List.wrap(Map.get(pruning, :eliminations)),
+                  &(&1.token_index == token_index)) do
+                Map.put(choice, :score_kind, :conditional_on_structural_pruning)
+              else
+                choice
+              end
+            end)
           end)
 
         {word_choices, mwe_choices} =

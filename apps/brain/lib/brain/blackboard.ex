@@ -38,6 +38,7 @@ defmodule Brain.Blackboard do
     [:core, :lifg, :structural_competition],
     # P-057 compact conceptual evidence and morphology delivery audit.
     [:core, :lifg, :conceptual_competition],
+    [:brain, :lifg, :candidate_pruning],
     # Typed composition outcome only; full derivation stays in SemanticInput.
     [:core, :semantic, :composition],
     [:brain, :pfc, :policy],

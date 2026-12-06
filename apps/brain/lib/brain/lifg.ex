@@ -641,6 +641,7 @@ defmodule Brain.LIFG do
           :mwe_fallback,
           :source,
           :stage1_local_mwe_fallback,
+          :structural_pruning_plan,
           :stage1_stop_event,
           :grammar_weight,
           :sense_focus?,

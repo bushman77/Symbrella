@@ -215,6 +215,7 @@ defmodule Brain.LIFG.FallbackRerun do
           scores: scores_mode,
           margin_threshold: margin_thr,
           sense_focus?: Keyword.get(opts, :sense_focus?, true),
+          structural_pruning_plan: Keyword.get(opts, :structural_pruning_plan, []),
           chargram_event:
             Keyword.get(opts, :chargram_event, [:brain, :lifg, :chargram_violation]),
           boundary_event: Keyword.get(opts, :boundary_event, [:brain, :lifg, :boundary_drop]),
