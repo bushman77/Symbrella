@@ -209,6 +209,44 @@ defmodule Core.LIFG.RelationalFeedbackTest do
     assert RelationalFeedback.attach(forged, apply?: false).lifg_feedback.conceptual_competition.decisions == []
   end
 
+  test "replayed conceptual cohort reaches provisional composition without an exact flip" do
+    det = "the|determiner|1"
+    a = "grassy|adjective|1"
+    one = "field|noun|1"
+    two = "field|noun|2"
+    other = "field|noun|3"
+    cells = [
+      %{id: det, norm: "the", pos: "determiner"},
+      %{id: a, norm: "grassy", pos: "adjective", definition: "Covered with grass."},
+      %{id: one, norm: "field", pos: "noun", definition: "An area of land covered with grass."},
+      %{id: two, norm: "field", pos: "noun", definition: "An open area of land covered with grass."},
+      %{id: other, norm: "field", pos: "noun", definition: "A domain of study."}]
+    choices = [%{token_index: 0, id: det, lemma: "the", pos: "determiner", score: 1.0},
+      %{token_index: 1, id: a, lemma: "grassy", pos: "adjective", score: 1.0,
+        candidate_probs: %{a => 1.0}},
+      %{token_index: 2, id: other, lemma: "field", pos: "noun", score: 0.34,
+        candidate_probs: %{one => 0.33, two => 0.33, other => 0.34}}]
+    si = %SemanticInput{sentence: "the grassy field", source: :test,
+      tokens: Enum.with_index(~w(the grassy field), fn word, index ->
+        %{index: index, phrase: word, n: 1} end),
+      active_cells: cells, lifg_choices: choices, semantic_choices: choices,
+      sense_candidates: %{1 => [Enum.at(cells, 1)], 2 => Enum.drop(cells, 2)}}
+      |> Core.Syntax.Signatures.attach()
+      |> Core.Brain.ATL.ingest([])
+      |> RelationalFeedback.attach()
+      |> Core.Semantic.Composition.attach()
+    assert Enum.any?(si.semantic_choices, &(&1.id == other))
+    assert [%{kind: :provisional_nominal_property, supported_head_ids: [^one, ^two],
+      exact_sense_status: :unresolved, formally_verified?: false,
+      factual_authority?: false}] = Core.Semantic.PartialConceptual.verified(si)
+    assert Core.Semantic.PartialConceptual.verified(%{si | active_cells: []}) == []
+    forged = Map.update!(si, :lifg_feedback, &Map.put(&1, :partial_constructions, [%{kind: :invented}]))
+    assert Core.Semantic.PartialConceptual.verified(forged) == []
+    context = Core.Brain.WM.Comprehension.context_from(si, %{understood: [], uncertain: ["field"]})
+    assert context.partial_constructions == Core.Semantic.PartialConceptual.verified(si)
+    assert context.understood == []
+  end
+
   test "refuses to change an MWE-owned canonical role" do
     si = input()
 

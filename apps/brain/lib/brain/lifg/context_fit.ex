@@ -267,6 +267,35 @@ defmodule Brain.LIFG.ContextFit do
 
   def predicate_morphology(_), do: %{}
 
+  @doc "Diagnostic only: show dictionary root witnesses and actual delivery status."
+  def predicate_morphology_audit(si) when is_map(si) do
+    roles = case Map.get(si, :role_competition) do
+      %{source: :core_syntax_and_attested_dictionary_pos, roles: r} when is_map(r) -> r
+      _ -> %{}
+    end
+    roots = predicate_morphology(si)
+    List.wrap(Map.get(si, :sentence_signatures))
+    |> Enum.filter(&match?(%{id: :finite_pp_clause, source: :core_syntax,
+      roles: %{subject_head: _, predicate: _}}, &1))
+    |> Enum.take(4)
+    |> Enum.map(fn %{span: span, roles: %{subject_head: subject, predicate: predicate}} ->
+      token = Enum.find(List.wrap(Map.get(si, :tokens)), fn t ->
+        Map.get(t, :index) == predicate and Map.get(t, :n, 1) == 1
+      end)
+      surface = if is_map(token), do: Map.get(token, :phrase)
+      word = if is_binary(surface), do: String.downcase(String.trim(surface))
+      buckets = Map.get(si, :sense_candidates) || %{}
+      cells = List.wrap(Map.get(si, :active_cells)) ++
+        List.wrap(Map.get(buckets, predicate) || Map.get(buckets, Integer.to_string(predicate)))
+      witnesses = cells |> Enum.flat_map(&finite_root(&1, word)) |> Enum.uniq() |> Enum.take(16)
+      %{span: span, subject_index: subject, predicate_index: predicate,
+        subject_role: Map.get(roles, subject), predicate_role: Map.get(roles, predicate),
+        root_witnesses: witnesses, delivered: Map.get(roots, subject),
+        status: if(Map.has_key?(roots, subject), do: :delivered, else: :not_delivered)}
+    end)
+  end
+  def predicate_morphology_audit(_), do: []
+
   defp compatible_predicate_span?({first, last}, {pfirst, plast}, index)
        when is_integer(first) and is_integer(last) and is_integer(pfirst) and
             is_integer(plast) do

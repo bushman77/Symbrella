@@ -151,7 +151,8 @@ defmodule Core.LIFG.Attach do
                     (map_size(scores) <= 64 or
                        (Keyword.get(lifg_opts, :synapse_eval_full_scores?, false) == true and
                           map_size(scores) <= 256) or
-                        (supported_role_conflict?(si_after, token_index, chosen_id2) and
+                        ((supported_role_conflict?(si_after, token_index, chosen_id2) or
+                          conceptual_slot?(si_after, token_index)) and
                          map_size(scores) <= 256)),
                   do: scores, else: nil),
               score: score2
@@ -205,6 +206,17 @@ defmodule Core.LIFG.Attach do
   end
 
   def run_and_attach(si, _lifg_opts), do: si
+
+  # Preserve complete priors for bounded adjective–noun signature slots.
+  defp conceptual_slot?(si, index) do
+    Enum.any?(List.wrap(Map.get(si, :sentence_signatures)), fn
+      %{id: :noun_phrase, source: :core_syntax,
+        roles: %{determiner: _, modifier: modifier, head: head},
+        required_features: %{modifier: [:pos_adjective], head: [:pos_noun]}} ->
+        index in [modifier, head]
+      _ -> false
+    end)
+  end
 
   defp supported_role_conflict?(si, index, chosen_id) do
     case Map.get(si, :role_competition) do

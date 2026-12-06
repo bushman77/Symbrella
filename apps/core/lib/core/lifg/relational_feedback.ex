@@ -26,12 +26,9 @@ defmodule Core.LIFG.RelationalFeedback do
         []
       end
 
-    nominal? = Enum.any?(List.wrap(Map.get(si, :sentence_signatures)), fn
-      %{id: :noun_phrase, source: :core_syntax,
-        required_features: %{modifier: [:pos_adjective]}} -> true
-      _ -> false
-    end)
-    replayed = if nominal? and Keyword.get(opts, :conceptual?, true),
+    signatures = List.wrap(Map.get(si, :sentence_signatures))
+    replayed = if signatures != [] and length(signatures) <= 64 and
+        Keyword.get(opts, :conceptual?, true),
       do: Core.Syntax.Signatures.detect(si), else: []
     conceptual = LIFG.conceptual(si, replayed, opts)
 
@@ -52,12 +49,15 @@ defmodule Core.LIFG.RelationalFeedback do
           |> Enum.reduce({[], reserved}, fn edge, {accepted, protected} ->
             proposals = edge.decisions
             indices = MapSet.new([edge.modifier, edge.head])
-            if proposals != [] and MapSet.disjoint?(indices, protected) and
-                 length(priority) + length(accepted) + length(proposals) <= 4 and
-                 Enum.all?(proposals, &can_revise?(si, &1)) do
-              {accepted ++ proposals, MapSet.union(protected, indices)}
-            else
-              {accepted, protected}
+            cond do
+              proposals != [] and MapSet.disjoint?(indices, protected) and
+                  length(priority) + length(accepted) + length(proposals) <= 4 and
+                  Enum.all?(proposals, &can_revise?(si, &1)) ->
+                {accepted ++ proposals, MapSet.union(protected, indices)}
+              is_map(Map.get(edge, :conceptual_cohort)) ->
+                {accepted, MapSet.union(protected, indices)}
+              true ->
+                {accepted, protected}
             end
           end)
         remaining = report.decisions
@@ -105,6 +105,20 @@ defmodule Core.LIFG.RelationalFeedback do
       end))
       |> Map.put(:applied?, applied != [])
       |> Map.put(:mode, if(apply?, do: :bounded_reanalysis, else: :observe_only))
+
+    Core.Telemetry.emit([:core, :lifg, :conceptual_competition],
+      %{pairs: Map.get(conceptual, :pairs_evaluated, 0), revisions: length(applied)},
+      %{status: conceptual.status, factual_authority?: false,
+        morphology: Map.get(result, :predicate_morphology),
+        morphology_audit: Brain.LIFG.ContextFit.predicate_morphology_audit(si),
+        signature_hypotheses: length(get_in(conceptual, [:signature_filter, :hypotheses]) || []),
+        edges: Enum.map(conceptual.edges, fn edge ->
+          compact = Map.take(edge, [:modifier, :head, :span, :status, :pair_count, :joint_gap])
+          case Map.get(edge, :conceptual_cohort) do
+            %{} = cohort -> Map.put(compact, :conceptual_cohort, Map.drop(cohort, [:witness_pairs]))
+            _ -> compact
+          end
+        end)})
 
     out
     |> Map.put(:lifg_feedback, result)

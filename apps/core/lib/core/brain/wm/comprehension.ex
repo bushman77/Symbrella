@@ -322,6 +322,12 @@ defmodule Core.Brain.WM.Comprehension do
       verification: :conversation_context_only,
       updated_at_ms: System.system_time(:millisecond)
     }
+    |> then(fn context ->
+      case Core.Semantic.PartialConceptual.verified(si) do
+        [] -> context
+        partial -> Map.put(context, :partial_constructions, partial)
+      end
+    end)
   end
 
   defp reported_location(_, %{operation: :report_location, reported_location: report}, _),

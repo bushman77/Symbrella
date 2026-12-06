@@ -36,6 +36,44 @@ defmodule Brain.LIFG.ConceptualCompatibilityTest do
     assert [%{status: :joint_tie_or_weak_margin}] = C.evaluate(tied, [@edge]).edges
   end
 
+  test "near-tied physical meanings support a provisional group without an exact flip" do
+    si = fixture()
+    priors = %{"field|noun|1" => 0.33, "field|noun|3" => 0.33,
+      "field|noun|2" => 0.34}
+    raw = List.update_at(si.lifg_choices, 1, &Map.put(&1, :candidate_probs, priors))
+    si = %{si | lifg_choices: raw, semantic_choices: raw}
+    si = update_in(si.sense_candidates[2], &(&1 ++ [
+      %{id: "field|noun|3", definition: "An area of land covered with grass."}]))
+    report = C.evaluate(si, [@edge])
+    assert report.decisions == []
+    assert [%{status: :joint_tie_or_weak_margin, conceptual_cohort: cohort}] = report.edges
+    assert cohort.supported_head_ids == ["field|noun|1", "field|noun|3"]
+    assert cohort.exact_sense_status == :unresolved
+    refute cohort.factual_authority?
+    assert cohort.category_margin > 0.05
+  end
+
+  test "candidate partitions are reversible and do not renormalize" do
+    priors = %{"field|noun|1" => 0.3, "field|verb|1" => 0.7}
+    view = Brain.LIFG.SignatureFilter.partition(priors, "field", ["noun"])
+    assert view.eligible == %{"field|noun|1" => 0.3}
+    assert view.suppressed == %{"field|verb|1" => 0.7}
+    assert Map.merge(view.eligible, view.suppressed) == priors
+    assert Brain.LIFG.SignatureFilter.partition(priors, "field", ["verb"]).eligible ==
+      %{"field|verb|1" => 0.7}
+  end
+
+  test "contrast language is not positive shared-term evidence" do
+    si = fixture()
+    si = put_in(si.sense_candidates[1], [%{id: "grassy|adjective|1",
+      definition: "Existing in thought, as opposed to an object."}])
+    si = put_in(si.sense_candidates[2], [
+      %{id: "field|noun|1", definition: "An object."},
+      %{id: "field|noun|2", definition: "A domain of study."}])
+    assert [%{status: :no_positive_evidence, conceptual_cohort: nil}] =
+      C.evaluate(si, [@edge]).edges
+  end
+
   test "truncated priors, MWE ownership, overlapping edges and ablation abstain" do
     si = fixture()
     raw = List.update_at(si.lifg_choices, 1, &Map.put(&1, :candidate_probs, %{"field|noun|2" => 0.51}))

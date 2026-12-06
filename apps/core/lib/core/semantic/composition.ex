@@ -17,6 +17,7 @@ defmodule Core.Semantic.Composition do
   @spec attach(map()) :: map()
   def attach(%{} = si) do
     proof = derive(si)
+    partial = Core.Semantic.PartialConceptual.derive(si)
     blockers = if(is_map(proof), do: [], else: Diagnosis.blocked_roles(si))
     admission_audit = if(is_map(proof), do: [], else: Diagnosis.admission_audit(si))
     abstention_reason =
@@ -25,6 +26,13 @@ defmodule Core.Semantic.Composition do
     updated =
       si
       |> Map.put(:compositional_derivation, proof)
+      |> then(fn current ->
+        if partial == [] do
+          current
+        else
+          Map.update!(current, :lifg_feedback, &Map.put(&1, :partial_constructions, partial))
+        end
+      end)
       |> Trace.append(:semantic_composition,
         decision: if(is_map(proof), do: :derived, else: :abstained),
         reason: if(is_map(proof), do: :closed_typed_lambda_composition, else: abstention_reason),
@@ -53,6 +61,8 @@ defmodule Core.Semantic.Composition do
         abstention_reason: if(is_map(proof), do: nil, else: abstention_reason),
         blockers: blockers,
         admission_audit: admission_audit,
+        partial_constructions: partial,
+        partial_construction_count: length(partial),
         factual_authority?: false
       })
 

@@ -153,7 +153,8 @@ defmodule Brain.LIFG.RelationalFeedback do
     edges = structural_edges(si)
     original = List.wrap(Map.get(si, :sentence_signatures))
     pairs =
-      replayed_signatures
+      (if length(replayed_signatures) <= 64 and length(original) <= 64,
+        do: replayed_signatures, else: [])
       |> Enum.flat_map(fn
         %{id: :noun_phrase, source: :core_syntax, span: {first, last},
           roles: %{determiner: det, modifier: modifier, head: head},
@@ -173,6 +174,7 @@ defmodule Brain.LIFG.RelationalFeedback do
       end)
       |> Enum.uniq()
     Brain.LIFG.ConceptualCompatibility.evaluate(si, pairs, opts)
+    |> Map.put(:signature_filter, Brain.LIFG.SignatureFilter.views(si, replayed_signatures))
   end
 
   @doc "Extract only relationships whose indices match both Syntax and ATL."

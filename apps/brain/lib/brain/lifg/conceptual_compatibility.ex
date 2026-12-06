@@ -5,9 +5,11 @@ defmodule Brain.LIFG.ConceptualCompatibility do
   meaning serves as evidence. Missing evidence is neutral, not contradiction.
   """
   alias Brain.Utils.Safe
+  alias Brain.LIFG.SignatureFilter
   @max_edges 16
   @max_pairs 4096
   @max_senses 64
+  @max_original_senses 256
   @lambda 0.45
   @min_gap 0.05
   @stop MapSet.new(~w(the and for with from that this which when where what
@@ -68,6 +70,7 @@ defmodule Brain.LIFG.ConceptualCompatibility do
         current = Enum.find(ranked, &(&1.modifier_id == left.selected and &1.head_id == right.selected))
         second = Enum.at(ranked, 1)
         gap = if second, do: best.joint_score - second.joint_score, else: nil
+        cohort = partial_cohort(ranked, edge)
         status = cond do
           best.relational_support <= 0 -> :no_positive_evidence
           second == nil -> :no_competition
@@ -75,6 +78,8 @@ defmodule Brain.LIFG.ConceptualCompatibility do
           best.modifier_id == left.selected and best.head_id == right.selected -> :supported_existing_pair
           best.joint_score - current.joint_score < @min_gap -> :insufficient_joint_gain
           best.relational_support <= current.relational_support -> :no_relational_gain
+          best.evidence.typed_bridge? and best.evidence.shared_definition_terms == [] ->
+            :category_only_evidence
           true -> :revision_proposed
         end
         decisions = if status == :revision_proposed do
@@ -86,10 +91,38 @@ defmodule Brain.LIFG.ConceptualCompatibility do
         {Map.merge(base, %{status: status, pair_count: count, joint_gap: gap,
           lexical_priors: %{modifier: left.priors, head: right.priors},
           current_pair: current, preferred_pair: best, competing_hypotheses: Enum.take(ranked, 8),
+          conceptual_cohort: cohort,
+          signature_filter: %{modifier: left.filter, head: right.filter},
           decisions: decisions}), used + count}
       end
     else
       {:error, reason} -> {Map.put(base, :status, reason), used}
+    end
+  end
+
+  # A near-tie between compatible physical senses can support a group.
+  # Compare maxima, not summed sense mass. Unknown outside evidence is
+  # not a contradiction; no new exact sense winner is assigned here.
+  defp partial_cohort([best | _] = ranked, edge) do
+    {near, outside} = Enum.split_while(ranked, &(best.joint_score - &1.joint_score < @min_gap))
+    heads = near |> Enum.map(& &1.head_id) |> Enum.uniq() |> Enum.sort()
+    modifiers = near |> Enum.map(& &1.modifier_id) |> Enum.uniq() |> Enum.sort()
+    competitor = List.first(outside)
+    if length(heads) in 2..@max_senses and length(modifiers) == 1 and
+         is_map(competitor) and best.joint_score - competitor.joint_score >= @min_gap and
+         Enum.all?(near, fn pair ->
+           pair.evidence.typed_bridge? and pair.evidence.entity_type == :physical_entity and
+             pair.evidence.property == :material_property and
+             pair.relational_support > competitor.relational_support
+         end) do
+      %{status: :provisionally_supported, relation: :modifier_head, span: edge.span,
+        modifier_index: edge.modifier, head_index: edge.head,
+        modifier_id: hd(modifiers), supported_head_ids: heads,
+        category: :physical_entity, property: :material_property,
+        category_margin: best.joint_score - competitor.joint_score,
+        witness_pairs: Enum.map(near, &Map.take(&1, [:modifier_id, :head_id, :evidence])),
+        outside_head_id: competitor.head_id, outside_evidence_status: :not_established,
+        exact_sense_status: :unresolved, factual_authority?: false}
     end
   end
 
@@ -106,24 +139,27 @@ defmodule Brain.LIFG.ConceptualCompatibility do
       not is_binary(surface) or not is_binary(selected) or not is_map(canon) or
           Map.get(canon, :id) != selected or Map.get(canon, :kind) == :mwe ->
         {:error, :noncanonical_or_missing_word}
-      not is_map(probs) or map_size(probs) not in 1..@max_senses or
+      not is_map(probs) or map_size(probs) not in 1..@max_original_senses or
           not Enum.all?(probs, fn {id, p} -> is_binary(id) and is_number(p) and p > 0 and p <= 1 end) or
           abs(Enum.sum(Map.values(probs)) - 1.0) >= 0.005 or not Map.has_key?(probs, selected) ->
         {:error, :missing_complete_priors}
-      not is_list(bucket) or length(bucket) > @max_senses ->
+      not is_list(bucket) or length(bucket) > @max_original_senses ->
         {:error, :candidate_budget_or_missing_records}
       true ->
         records = Map.new(Enum.filter(bucket, &is_map/1), &{Safe.get(&1, :id), &1})
         prefix = String.downcase(String.trim(surface)) <> "|" <> pos <> "|"
-        eligible = Enum.filter(probs, fn {id, _} -> String.starts_with?(id, prefix) and
-          not String.ends_with?(id, "|fallback") end)
-        if not String.starts_with?(selected, prefix) or
+        filtered = SignatureFilter.partition(probs, surface, [pos])
+        eligible = filtered.eligible
+        if map_size(eligible) > @max_senses or not String.starts_with?(selected, prefix) or
              not Enum.all?(Map.keys(probs), &Map.has_key?(records, &1)) or
              not Enum.any?(eligible, fn {id, _} -> id == selected end) do
           {:error, :incomplete_or_incompatible_slate}
         else
           rows = Enum.map(eligible, fn {id, prior} -> extract(Map.fetch!(records, id), id, prior) end)
-          {:ok, %{index: index, selected: selected, priors: probs, rows: rows}}
+          {:ok, %{index: index, selected: selected, priors: probs, rows: rows,
+            filter: %{eligible_ids: Map.keys(eligible) |> Enum.sort(),
+              suppressed_ids: Map.keys(filtered.suppressed) |> Enum.sort(),
+              original_distribution_retained?: true}}}
         end
     end
   end
@@ -139,7 +175,11 @@ defmodule Brain.LIFG.ConceptualCompatibility do
     text = String.downcase(raw) |> String.replace(~r/\A\s*(?:\([^)]{1,160}\)\s*)+/u, "")
     literal? = not Regex.match?(~r/\b(?:figurative(?:ly)?|metaphorical|alt-of|form-of|abbreviation|initialism|acronym)\b/u, label <> " " <> text) and
       not Enum.any?(tags, &(&1 in ~w(tag:figuratively tag:figurative tag:form-of tag:alt-of tag:abbreviation tag:initialism tag:acronym)))
-    words = Regex.scan(~r/\p{L}+/u, text) |> Enum.map(&hd/1)
+    # Conservative abstention on contrast/negation, not a polarity parser.
+    overlap_text =
+      if Regex.match?(~r/\b(?:not|without|rather than|as opposed to|in contrast to|unlike|instead of)\b/u, text),
+        do: "", else: text
+    words = Regex.scan(~r/\p{L}+/u, overlap_text) |> Enum.map(&hd/1)
     terms = words |> Enum.reject(&(String.length(&1) < 4 or MapSet.member?(@stop, &1)))
       |> Enum.uniq() |> Enum.take(32) |> MapSet.new()
     # Generic explicit definition patterns, not a word-to-answer lookup.
