@@ -147,6 +147,9 @@ defmodule Core.LIFG.Attach do
                 candidate_field(chosen_candidate, [:definition, :def, :gloss, :meaning]),
               example: candidate_field(chosen_candidate, [:example, :ex, :usage, :sample]),
               alt_ids: alt_ids,
+              # Keep the original Stage1 competition separate from any Core
+              # POS/tie-break selection. Consumers evaluate against current ID.
+              lexical_competition: Map.get(ch, :lexical_competition),
               semantic_control: Map.get(ch, :semantic_control),
               usage_register: Map.get(ch, :usage_register),
               spatial_pp: Map.get(ch, :spatial_pp),

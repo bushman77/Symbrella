@@ -992,6 +992,14 @@ defmodule Brain.LIFG.Stage1 do
 
         margin = Float.round(max(margin0, 0.0), 6)
 
+        # Full unrounded distribution, before reliability caps or score truncation.
+        # Preserve the old ranking/control path; metrics do not calibrate scores.
+        pruning = Map.get(ctx.si, :candidate_pruning) || %{}
+        pruned? = Enum.any?(List.wrap(Map.get(pruning, :eliminations)),
+          &(Map.get(&1, :token_index) == tok_index))
+        lexical_competition =
+          Brain.LIFG.CompetitionMetrics.measure(ranked, structurally_pruned?: pruned?)
+
         _ =
           if not closed_class_slate? and ctx.cerebellum_learn? do
             cereb_learn(ctx.si, chosen_id, feats, base_scores, cereb_opts)
@@ -1051,6 +1059,7 @@ defmodule Brain.LIFG.Stage1 do
           alt_ids: alt_ids,
           margin: margin,
           prob_margin: margin,
+          lexical_competition: lexical_competition,
           weak?: margin_weak? or low_confidence?,
           semantic_control: semantic_control,
           usage_register: usage_register,

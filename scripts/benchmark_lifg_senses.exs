@@ -479,6 +479,7 @@ defmodule Symbrella.BenchmarkLIFGSenses do
         changed_after_stage1?: is_binary(raw_id) and raw_id != final_id,
         stage1_top_probability: if(is_map(report), do: report.reported_top_probability),
         stage1_margin: if(is_map(report), do: report.reported_probability_margin),
+        lexical_competition: Brain.LIFG.CompetitionMetrics.for_choice(final),
         stage1_candidate_count:
           if(is_map(report), do: report.reported_candidate_count),
         stage1_pos_mass: if(is_map(report), do: report.pos_probability_mass),
@@ -502,6 +503,7 @@ defmodule Symbrella.BenchmarkLIFGSenses do
         end)
       %{grade: grade, pos_grade: pos_grade, canonical_grade: canonical_grade,
         performance: perf, gold_removed?: gold_removed?,
+        lexical_competition: Brain.LIFG.CompetitionMetrics.for_choice(final),
         canonical_mwe_covered?: covering_semantic_choices != [],
         context_focus: if(is_map(final), do: Map.get(final, :sense_focus), else: nil),
         note: if(is_nil(report), do: :raw_audit_missing)}
@@ -515,9 +517,14 @@ defmodule Symbrella.BenchmarkLIFGSenses do
     missed = Enum.count(results, &(&1.pos_grade == :no_final_choice))
     focuses = results |> Enum.map(&Map.get(&1, :context_focus)) |> Enum.filter(&is_map/1)
 
+    competitions = results |> Enum.map(&Map.get(&1, :lexical_competition)) |> Enum.filter(&is_map/1)
     IO.puts("\n=== Results ===")
     IO.inspect(%{
       cases: length(results),
+      competition_reports: length(competitions),
+      competition_status_counts: Enum.frequencies_by(competitions, & &1.status),
+      unresolved_exact_sense_competitions: Enum.count(competitions, &(&1.exact_sense_status == :unresolved)),
+      selection_differs_from_ranked_top: Enum.count(competitions, & &1.selected_differs_from_ranked_top?),
       pruning_removed_records: Enum.sum(Enum.map(results, &get_in(&1, [:performance, :removed_count]))),
       reviewed_gold_removed: Enum.count(results, &(Map.get(&1, :gold_removed?) == true)),
       total_resolve_us: Enum.sum(Enum.map(results, &get_in(&1, [:performance, :elapsed_us]))),

@@ -92,6 +92,20 @@ defmodule Core.Comprehension.Summary do
 
     {strong, weak, stats} = split_choice_terms(choices)
     unresolved = unresolved_content_terms(tokens, choices)
+    # Unresolved sense competition is distinct from absent lexical coverage.
+    # Preserve the existing function-word POS-mass policy.
+    lexical_uncertainty = choices
+      |> Enum.flat_map(fn choice ->
+        case Brain.LIFG.CompetitionMetrics.for_choice(choice) do
+          %{exact_sense_status: :unresolved} = report ->
+            [Map.merge(Map.take(report, [:status, :candidate_count, :absolute_margin,
+              :relative_margin, :normalized_entropy, :tied_count, :selected_id,
+              :exact_sense_status, :structurally_pruned?, :selected_differs_from_ranked_top?]),
+              %{term: choice_term(choice), token_index: choice_token_index(choice),
+                factual_authority?: false})]
+          _ -> []
+        end
+      end)
 
     recognized_topics =
       []
@@ -129,7 +143,9 @@ defmodule Core.Comprehension.Summary do
       |> Enum.reject(&(&1 in understood or MapSet.member?(lexical_parts, &1)))
       |> Enum.take(@summary_limit)
 
-    stats = Map.put(stats, :unresolved_content, length(unresolved))
+    stats = stats
+      |> Map.put(:unresolved_content, length(unresolved))
+      |> Map.put(:unresolved_lexical_competitions, length(lexical_uncertainty))
     reasons = degradation_reasons(stats, choices)
       |> maybe_reason(finite_clause_conflict?(si, choices), :unresolved_finite_clause_roles)
     degraded? = reasons != []
@@ -155,6 +171,7 @@ defmodule Core.Comprehension.Summary do
       provisional_interpretation: provisional,
       active_referents: active_referents,
       selected_lexical_candidates: selected_lexical_candidates,
+      lexical_uncertainty: Enum.take(lexical_uncertainty, @summary_limit),
       understood: understood,
       lexical_meanings: lexical_meanings,
       syntactic_relations: syntactic_relations,
@@ -402,7 +419,7 @@ defmodule Core.Comprehension.Summary do
   defp sense_weak?(choice, score) do
     case function_pos_mass(choice) do
       mass when is_number(mass) -> mass < @function_pos_mass_floor
-      _ -> score < @weak_score
+      _ -> score < @weak_score or Brain.LIFG.CompetitionMetrics.unresolved?(choice)
     end
   end
 
@@ -606,6 +623,7 @@ defmodule Core.Comprehension.Summary do
       provisional_topics: [],
       provisional_interpretation: nil,
       selected_lexical_candidates: [],
+      lexical_uncertainty: [],
       understood: [],
       lexical_meanings: [],
       syntactic_relations: [],
