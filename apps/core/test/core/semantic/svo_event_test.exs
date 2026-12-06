@@ -52,6 +52,77 @@ defmodule Core.Semantic.SVOEventTest do
     }
   end
 
+
+  test "past-tense SVO uses attested morphology, composes native reply and supports recall",
+       %{sid: sid, owner: owner} do
+    previous_llm = Application.get_env(:core, :llm_inference_enabled?)
+    Application.put_env(:core, :llm_inference_enabled?, false)
+
+    on_exit(fn ->
+      if is_nil(previous_llm),
+        do: Application.delete_env(:core, :llm_inference_enabled?),
+        else: Application.put_env(:core, :llm_inference_enabled?, previous_llm)
+    end)
+
+    si = inflected_input()
+    past = %{
+      si
+      | sentence: "The artist drew a picture.",
+        tokens: Enum.map(si.tokens, fn
+          %{index: 2} = token -> %{token | phrase: "drew"}
+          other -> other
+        end)
+    }
+
+    choices = Enum.map(si.lifg_choices, fn
+      %{token_index: 2} = choice ->
+        %{choice | id: "drew|verb|1", lemma: "drew"}
+      other -> other
+    end)
+
+    past =
+      past
+      |> Map.put(:lifg_choices, choices)
+      |> Map.put(:atl_slate, %{winners: choices})
+      |> Map.put(:active_cells, [
+        %{id: "the|determiner|1", pos: "determiner", norm: "the"},
+        %{id: "artist|noun|1", pos: "noun", norm: "artist"},
+        %{id: "drew|verb|1", pos: "verb", norm: "drew",
+          definition: "simple past of draw",
+          semantic_atoms: ["tag:form-of", "tag:past"]},
+        %{id: "a|determiner|1", pos: "determiner", norm: "a"},
+        %{id: "picture|noun|1", pos: "noun", norm: "picture"}
+      ])
+      |> Core.Syntax.Signatures.attach()
+
+    assert Enum.any?(past.sentence_signatures,
+      &(&1.id == :finite_past_svo_candidate))
+    past = past |> EpisodicProjection.attach() |> Core.Semantic.SentenceMeaning.attach()
+    assert [%{relation: "verb_draw", source_frame: :finite_past_svo,
+              participants: %{"tense" => "past", "surface_predicate" => "drew"}}] =
+             past.episodic_candidates
+    assert past.sentence_meaning.source_frame == :finite_past_svo
+
+    {_tone, answer, meta} =
+      Response.plan(Map.merge(past, %{text: past.sentence, confidence: 0.8,
+        session_id: sid}), %{})
+    assert answer == "You're saying that the artist drew a picture."
+    assert meta.response_source == :symbolic_generation
+
+    assert :ok = EpisodicMemory.remember_projected_events(past, past.sentence, sid)
+    assert %{source_frame: "finite_past_svo",
+             participants: %{"surface_predicate" => "drew", "tense" => "past"}} =
+             Brain.Hippocampus.user_event(owner, "artist", "verb_draw")
+    assert {"Drew a picture.", _} =
+             EpisodicMemory.reply("What did the artist do?")
+
+    without_proof = put_in(past.active_cells, [
+      %{id: "drew|verb|1", norm: "drew", pos: "verb",
+        definition: "simple past of draw", semantic_atoms: []}
+    ])
+    assert [] == SVOEvent.project(without_proof, without_proof.sentence)
+  end
+
   test "new predicate projects from syntax, LIFG and ATL and survives across sessions", %{sid: sid, owner: owner} do
     si = EpisodicProjection.attach(input())
 
@@ -97,6 +168,7 @@ defmodule Core.Semantic.SVOEventTest do
           {"What does the artist draw?", "A picture."},
           {"What did the artist draw?", "A picture."},
           {"What does the artist do?", "Draws a picture."},
+          {"What did the artist do?", "Draws a picture."},
           {"Who draws a picture?", "The artist."}
         ] do
       assert {:warm, ^expected,
@@ -154,6 +226,7 @@ defmodule Core.Semantic.SVOEventTest do
     }
     assert :ok = EpisodicMemory.remember_event(sings, sid, "The artist sings a song.")
     assert EpisodicMemory.reply("What does the artist do?") == nil
+    assert EpisodicMemory.reply("What did the artist do?") == nil
 
     retracted = %{event | status: :retracted}
     assert :ok = EpisodicMemory.remember_event(retracted, sid, "I withdraw that assertion.")
@@ -169,6 +242,20 @@ defmodule Core.Semantic.SVOEventTest do
              ActionQuestions.parse("What does the artist draw?")
     assert {:activity, "artist"} =
              ActionQuestions.parse("What does the artist do?")
+    assert {:activity, "artist"} =
+             ActionQuestions.parse("What did the artist do?")
+    assert {:forward, "artist", "draw"} =
+             ActionQuestions.parse("What did the artist draw?")
+    assert ActionQuestions.parse("What did the artist make?") ==
+             {:forward, "artist", "make"}
+    assert ActionQuestions.parse("What did the artist do without permission?") == nil
+    assert ActionQuestions.parse("What did the artist draw without permission?") == nil
+    assert ActionQuestions.parse("What did the artist draw a picture?") == nil
+    assert {:forward, "talented young artist", "draw"} =
+             ActionQuestions.parse("What did the talented young artist draw?")
+    assert {:activity, "school art teacher"} =
+             ActionQuestions.parse("What did the school art teacher do?")
+
     assert {:reverse, "draws", "a picture"} =
              ActionQuestions.parse("Who draws a picture?")
 
@@ -309,7 +396,22 @@ defmodule Core.Semantic.SVOEventTest do
     # Turning off response generation must neither announce persistence
     # nor erase the proof. Actual event recording is a separate side effect.
     planned = Core.Response.Attach.maybe_build_response_plan(si, response: :off)
-    assert planned == si
+    # Preserve the SVO proof and every original field; lineage is observational.
+    assert Map.delete(planned, :decision_lineage) == Map.delete(si, :decision_lineage)
+    assert Map.get(planned, :response_text) == nil
+    assert Map.get(planned, :response_meta) == nil
+    assert Map.get(planned, :selected_action) == nil
+    assert Map.get(planned, :agency_commands) == nil
+    assert Map.get(planned, :agency_command_results) == nil
+    assert %{
+      v: 1,
+      reason: :response_disabled,
+      reconciliation: :not_planned,
+      final_action: nil,
+      final_command_statuses: [],
+      delivery_status: :not_observed
+    } = planned.decision_lineage
+    assert Brain.Hippocampus.user_event(owner, "artist", "verb_draw") == nil
 
     assert :ok = SideEffects.record_turn(sid, si.sentence, "I understand.", planned)
     assert %{value: "a picture", sentence: "The artist draws a picture."} =

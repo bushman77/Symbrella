@@ -9,6 +9,7 @@ defmodule SymbrellaWeb.HomeLive do
   alias SymbrellaWeb.HomeLive.MoodBadge
   alias SymbrellaWeb.HomeLive.ExplainEvidence
   alias Core.Response
+  alias Core.Response.FinitePastResponseGate
   alias Core.Curiosity.EpisodeProbe
   alias Core.LexicalExplain
 
@@ -112,21 +113,30 @@ defmodule SymbrellaWeb.HomeLive do
 
         ChatHistory.append(socket.assigns.session_id, msg)
 
+        trace_id = socket.assigns.pending_user_turn.id
+        session_id = socket.assigns.session_id
+
         task =
           Task.Supervisor.async_nolink(Symbrella.TaskSup, fn ->
-            if training_archive_enabled?(), do: Brain.Hippocampus.TurnTrace.start()
-            planned = build_planned_reply(text, socket.assigns.session_id)
+            Core.CognitiveTrace.with_trace(trace_id, fn ->
+              if training_archive_enabled?(), do: Brain.Hippocampus.TurnTrace.start()
 
-            if training_archive_enabled?() do
-              trace = Brain.Hippocampus.TurnTrace.finish_with_status()
+              planned =
+                Core.CognitiveTrace.stage(:chat_route, fn ->
+                  build_planned_reply(text, session_id)
+                end)
 
-              planned
-              |> Map.put(:hippocampal_events, trace.events)
-              |> Map.put(:worker_trace_status, trace.status)
-              |> Map.put(:runtime_observation, Core.TrainingArchive.RuntimeObservation.capture())
-            else
-              planned
-            end
+              if training_archive_enabled?() do
+                trace = Brain.Hippocampus.TurnTrace.finish_with_status()
+
+                planned
+                |> Map.put(:hippocampal_events, trace.events)
+                |> Map.put(:worker_trace_status, trace.status)
+                |> Map.put(:runtime_observation, Core.TrainingArchive.RuntimeObservation.capture())
+              else
+                planned
+              end
+            end)
           end)
 
         {:noreply, assign(socket, :pending_task, task)}
@@ -210,12 +220,41 @@ defmodule SymbrellaWeb.HomeLive do
       reply
       |> Map.put(:hippocampal_events, worker_memory_events ++ final_trace.events)
       |> Map.put(:final_trace_status, final_trace.status)
-      |> Core.StateDump.capture(:chat_reply)
 
-    reply_text = reply.text
+    original_text = reply.text
     tone = Map.get(reply, :tone)
     meta = Map.get(reply, :meta)
     si = Map.get(reply, :si, %{})
+
+    # Replace only an explicitly recognized stock module follow-up. Other
+    # replies retain their text, and genuine questions are never duplicated.
+    clarification =
+      Core.Curiosity.ClarificationLoop.observe(
+        socket.assigns.session_id, si, original_text, meta || %{}
+      )
+    reply_text = Core.Curiosity.ClarificationLoop.display_text(original_text, clarification)
+    meta =
+      if match?({:replace_generic, _, _}, clarification) do
+        history_status =
+          Core.Response.LlmChatHistory.replace_last_assistant(
+            socket.assigns.session_id,
+            Map.get(si, :sentence, ""),
+            original_text,
+            reply_text
+          )
+
+        meta
+        |> Kernel.||(%{})
+        |> Map.put(:clarification_delivery, :replaced_generic_question)
+        |> Map.put(:clarification_history_sync, history_status)
+      else
+        meta
+      end
+    reply =
+      reply
+      |> Map.put(:text, reply_text)
+      |> Map.put(:meta, meta)
+      |> Core.StateDump.capture(:chat_reply)
     symbolic_frame = Map.get(reply, :symbolic_frame) || Map.get(si, :symbolic_frame)
 
     action_meta =
@@ -235,7 +274,16 @@ defmodule SymbrellaWeb.HomeLive do
         map_get(meta, :agent_action_candidates) ||
         map_get(action_meta || %{}, :candidates, [])
 
-    explain_text = Map.get(reply, :explain_text, reply_text)
+    explain_text =
+      case Map.get(reply, :explain_text, reply_text) do
+        original when is_binary(original) ->
+          if String.starts_with?(original, original_text),
+            do: String.replace_prefix(original, original_text, reply_text),
+            else: reply_text
+
+        _ ->
+          reply_text
+      end
     senses_selected = Map.get(reply, :senses_selected, [])
     # This is the same SemanticInput the console/API diagnostics report.
     # Pass a compact read-only projection; never reconstruct meaning from
@@ -291,18 +339,21 @@ defmodule SymbrellaWeb.HomeLive do
       Map.get(reply, :final_trace_status)
     )
 
-    {:noreply,
-     socket
-     |> assign(
-       bot_typing: false,
-       pending_task: nil,
-       pending_user_turn: nil,
-       message_text_by_id: Map.put(socket.assigns.message_text_by_id, bot_id, explain_text),
-       explain_by_id: Map.put(socket.assigns.explain_by_id, bot_id, explain_payload)
-     )
-     |> stream_insert(:messages, bot)
-     |> push_event("chat:scroll", %{to: "composer"})
-     |> schedule_curiosity_idle()}
+    socket =
+      socket
+      |> assign(
+        bot_typing: false,
+        pending_task: nil,
+        pending_user_turn: nil,
+        message_text_by_id: Map.put(socket.assigns.message_text_by_id, bot_id, explain_text),
+        explain_by_id: Map.put(socket.assigns.explain_by_id, bot_id, explain_payload)
+      )
+      |> stream_insert(:messages, bot)
+      |> maybe_display_clarification(clarification)
+      |> push_event("chat:scroll", %{to: "composer"})
+      |> schedule_curiosity_idle()
+
+    {:noreply, socket}
   end
 
   @impl true
@@ -408,6 +459,26 @@ defmodule SymbrellaWeb.HomeLive do
     end
   end
 
+  defp maybe_display_clarification(socket, {:ask, question, diagnostics}) do
+    prompt_id = "clarification-" <> Integer.to_string(System.unique_integer([:positive]))
+    payload = ChatHTML.explain_payload_for(%{
+      id: prompt_id, text: question, tone: :curious,
+      intent: :clarification, from: diagnostics
+    })
+    bot = %{id: prompt_id, role: :assistant, text: question, tone: :curious,
+      meta: diagnostics, session_id: socket.assigns.session_id,
+      explain_text: question, explain_payload: payload}
+    ChatHistory.append(socket.assigns.session_id, bot)
+    socket
+    |> assign(
+      message_text_by_id: Map.put(socket.assigns.message_text_by_id, prompt_id, question),
+      explain_by_id: Map.put(socket.assigns.explain_by_id, prompt_id, payload)
+    )
+    |> stream_insert(:messages, bot)
+  end
+
+  defp maybe_display_clarification(socket, _), do: socket
+
   @impl true
   def render(assigns), do: ChatHTML.chat(assigns)
 
@@ -501,6 +572,15 @@ defmodule SymbrellaWeb.HomeLive do
     Application.get_env(:symbrella_web, __MODULE__, [])
   end
 
+  # Both independent opt-ins are required before the UI may use Phase 3.
+  # No user text, query string, or browser parameter can enable the gate.
+  defp finite_past_chat_enabled? do
+    config = home_live_config()
+
+    Keyword.get(config, :finite_past_discourse_ledger?, false) == true and
+      Keyword.get(config, :finite_past_response_arbitration?, false) == true
+  end
+
   # ─────────────────────────────────────────────────────────────────────────────
   # Planner integration
   # ─────────────────────────────────────────────────────────────────────────────
@@ -513,8 +593,17 @@ defmodule SymbrellaWeb.HomeLive do
       source: :user
     }
 
+    # The memory fast path executes before Core's semantic pipeline. When an
+    # opted-in same-session finite-past question has a terminal arbitration
+    # decision, bypass this fast path and let Core's guarded planner handle it.
+    skip_memory? =
+      finite_past_chat_enabled?() and
+        FinitePastResponseGate.skip_legacy_fast_path?(
+          session_id, user_text, true)
+
     memory_reply =
-      if Code.ensure_loaded?(Response) and function_exported?(Response, :memory_reply, 1) do
+      if not skip_memory? and Code.ensure_loaded?(Response) and
+           function_exported?(Response, :memory_reply, 1) do
         Response.memory_reply(memory_si_like)
       end
 
@@ -569,7 +658,9 @@ defmodule SymbrellaWeb.HomeLive do
         enrich_lexicon?: true,
         lexicon_stage?: true,
         lifg_opts: [grammar_weight: 1.0],
-        session_id: session_id
+        session_id: session_id,
+        finite_past_discourse_ledger?: finite_past_chat_enabled?(),
+        finite_past_response_arbitration?: finite_past_chat_enabled?()
       )
       |> Map.put(:session_id, session_id)
 
@@ -593,10 +684,16 @@ defmodule SymbrellaWeb.HomeLive do
       # downgraded to LLM prose and the durable memory write is skipped.
       sentence: Map.get(si, :sentence),
       sentence_signatures: Map.get(si, :sentence_signatures),
+      provisional_interpretation: Map.get(si, :provisional_interpretation),
+      discourse_reference: Map.get(si, :discourse_reference),
       episodic_candidates: Map.get(si, :episodic_candidates),
       lifg_choices: Map.get(si, :lifg_choices),
       atl_slate: Map.get(si, :atl_slate),
       active_cells: Map.get(si, :active_cells),
+      comprehension: Map.get(si, :comprehension),
+      wm_context: Map.get(si, :wm_context),
+      lexical_constructions: Map.get(si, :lexical_constructions),
+      sentence_meaning: Map.get(si, :sentence_meaning),
       turn_context: Core.Response.Context.from_si(si)
     }
 
@@ -611,7 +708,11 @@ defmodule SymbrellaWeb.HomeLive do
           }
 
         Code.ensure_loaded?(Response) and function_exported?(Response, :plan, 2) ->
-          Response.plan(si_like, mood)
+          # A missing preattached response must not reopen the legacy memory
+          # fallback for a terminal Phase 3 question.
+          FinitePastResponseGate.route(si_like,
+            [finite_past_response_arbitration?: finite_past_chat_enabled?()],
+            fn -> Response.plan(si_like, mood) end)
 
         true ->
           {nil, format_si_reply(si), %{}}
@@ -1621,8 +1722,6 @@ defmodule SymbrellaWeb.HomeLive do
     end
   end
 
-  defp enforce_identity_reply(reply), do: reply
-
   defp enforce_identity_reply(%{} = reply, fallback_user_text)
        when is_binary(fallback_user_text) do
     si =
@@ -1740,8 +1839,6 @@ defmodule SymbrellaWeb.HomeLive do
     Regex.match?(~r/^\s*your\s+name\s+is\s+symbrella\.?\s*$/iu, text)
   end
 
-  defp assistant_identity_leak?(_text), do: false
-
   defp assistant_name_question_echo?(text) when is_binary(text) do
     text
     |> String.replace(~r/^\s*(?:symbrella|assistant)\s*:\s*/iu, "")
@@ -1751,8 +1848,6 @@ defmodule SymbrellaWeb.HomeLive do
     |> String.downcase()
     |> Kernel.in(["what is your name", "what is your name?"])
   end
-
-  defp assistant_name_question_echo?(_text), do: false
 
   defp deterministic_identity_reply(user_text, session_id) do
     if Code.ensure_loaded?(Response) and function_exported?(Response, :memory_reply, 1) do

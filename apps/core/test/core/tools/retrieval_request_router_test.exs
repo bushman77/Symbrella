@@ -85,6 +85,108 @@ defmodule Core.Tools.RetrievalRequestRouterTest do
     end
   end
 
+  test "public approval and popularity questions request dated source discovery" do
+    for question <- [
+          "can you tell me about Donald Trumps popularity and why it is changing",
+          "Why is Donald Trump's approval rating changing?",
+          "How has Justin Trudeau's popularity changed?",
+          "What is Kamala Harris's favorability?"
+        ] do
+      assert %{relation: :current_events, request_type: :current_events,
+               trigger: :public_polling_question, query: query} = route(question)
+      assert query =~ "approval rating"
+      assert query =~ "polls trend"
+      refute query =~ "can you tell me"
+    end
+
+    assert %{query: "Donald Trumps approval rating favorability polls trend"} =
+             route("can you tell me about Donald Trumps popularity and why it is changing")
+
+    assert route("Can you tell me why my sister's mood is changing?") == nil
+    assert route("Why is Elixir programming popular?") == nil
+  end
+
+  test "a small typo in tell mee does not poison the news query" do
+    text = "what can you tell mee about the Ukraine - Russia war as of current"
+    assert Core.Tools.WebRetrieval.RequestRouter.current_events_query(text) ==
+             "the Ukraine - Russia war"
+    assert %{query: "the Ukraine - Russia war", relation: :current_events,
+             request_type: :current_events} = route(text)
+  end
+
+  test "current-events extraction strips conversational lead-in without dropping the subject" do
+    query = "what can you tell me about the Ukranian - Russian war as of current"
+
+    assert Core.Tools.WebRetrieval.RequestRouter.current_events_query(query) ==
+             "the Ukranian - Russian war"
+
+    assert %{query: "the Ukranian - Russian war", relation: :current_events} =
+             route(query)
+  end
+
+  test "session-scoped negotiation follow-ups route to dated evidence, not generic invention" do
+    parent = "the Ukraine - Russia war"
+    focus = %{
+      topic: parent,
+      subtopic: "peace negotiations",
+      current_events?: true,
+      focus_transition: :sustain,
+      verification: :conversation_context_only
+    }
+
+    for question <- [
+          "What about peace negotiations?",
+          "Tell me more about those negotiations."
+        ] do
+      assert %{query: "the Ukraine - Russia war peace negotiations",
+               relation: :current_events,
+               request_type: :current_events,
+               trigger: :wm_topic_followup} =
+               route(question, %{wm_context: focus})
+    end
+
+    assert route("Tell me more about those negotiations.") == nil
+    assert route("Tell me more about those negotiations.",
+      %{wm_context: %{focus | current_events?: false}}) == nil
+
+    switched = %{focus | topic: "Elixir programming",
+                  subtopic: nil, current_events?: false, focus_transition: :shift}
+    assert route("Let's talk about Elixir programming instead.",
+      %{wm_context: switched}) == nil
+  end
+
+  test "current-year follow-up strips conversational lead-in and time suffix" do
+    year = Date.utc_today().year
+
+    history = [
+      %{"role" => "user",
+        "content" => "what can you tell me about the Ukranian - Russian war as of current"},
+      %{"role" => "assistant", "content" => "Recent news was retrieved."}
+    ]
+
+    assert %{query: query, relation: :current_events, trigger: :followup} =
+             route("how about in #{year}?", %{retrieval_history: history})
+
+    assert query == "the Ukranian - Russian war #{year}"
+  end
+
+  test "live conflict opinion without temporal keywords routes to dated news" do
+    query = "What do you think about the conflict between Iran and the United States?"
+
+    assert %{relation: :current_events, request_type: :current_events,
+             trigger: :conflict_opinion,
+             query: "the conflict between Iran and the United States"} = route(query)
+
+    assert %{relation: :current_events, request_type: :current_events,
+             trigger: :conflict_opinion} =
+      route("What are your thoughts on the war between Russia and Ukraine?")
+
+    assert route("What do you think about the conflict between my sister and me?") == nil
+    assert route("What do you think about the historical war between Britain and France?") == nil
+    assert route("What do you think about the Cold War?") == nil
+    assert route("What do you think about the hypothetical war between Mars and Venus?") == nil
+  end
+
   test "current-event false positives are rejected for personal statements" do
     assert route("I currently live in Maple Ridge.") == nil
     assert route("My sister is here right now.") == nil
@@ -226,6 +328,26 @@ defmodule Core.Tools.RetrievalRequestRouterTest do
     assert query =~ "Japanese railgun"
     refute query =~ "Apologies"
     refute query =~ "typo"
+  end
+
+  test "explicit follow-up keeps original news intent but not the recency suffix" do
+    current = [
+      %{"role" => "user",
+        "content" => "What is happening with the Japanese railgun news currently?"}
+    ]
+
+    assert %{relation: :current_events, request_type: :current_events,
+             trigger: :explicit_search,
+             query: "What is happening with the Japanese railgun news"} =
+             route("Search for it", %{retrieval_history: current})
+
+    general = [
+      %{"role" => "user", "content" => "Tell me about the Pacific Ocean"}
+    ]
+
+    assert %{relation: nil, request_type: :general_search,
+             trigger: :explicit_search, query: "the Pacific Ocean"} =
+             route("Search for it", %{retrieval_history: general})
   end
 
   test "standalone typo corrections and acknowledgements are never chosen as topics" do
@@ -445,5 +567,33 @@ defmodule Core.Tools.RetrievalRequestRouterTest do
     assert route("Where is my sister right now?") == nil
     assert route("What is my private bank balance?") == nil
     assert route("Where can I meet a friend?") == nil
+  end
+  test "year-only war follow-up uses prior user topic for current news" do
+    year = Date.utc_today().year
+    history = [
+      %{"role" => "user", "content" => "can you give me te detils of the Ukranian - Russian war?"},
+      %{"role" => "assistant", "content" => "It began in 2014."}
+    ]
+
+    assert %{relation: :current_events, request_type: :current_events,
+             trigger: :followup, query: query} =
+               route("how about in #{year}?", %{retrieval_history: history})
+    assert query =~ "Ukranian - Russian war"
+    assert query =~ Integer.to_string(year)
+
+    assert route("how about in #{year}?", %{retrieval_history: []}) == nil
+    assert route("how about in #{year + 1}?", %{retrieval_history: history}) == nil
+  end
+
+  test "WM context supplies the same-session topic when LLM history is empty" do
+    year = Date.utc_today().year
+    context = %{
+      wm_context: %{topic: "Ukraine Russia war", verification: :conversation_context_only},
+      retrieval_history: []
+    }
+
+    assert %{request_type: :current_events, query: query} =
+             route("what about in #{year}?", context)
+    assert query == "Ukraine Russia war #{year}"
   end
 end

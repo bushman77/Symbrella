@@ -172,6 +172,14 @@ defmodule Brain.Hippocampus do
 
   def user_observation(_, _), do: nil
 
+  @doc "Retrieve bounded, newest-first spatial reports for one trusted owner."
+  def user_observation_history(owner, key, limit)
+      when is_binary(owner) and is_binary(key) and is_integer(limit) and limit > 0 do
+    GenServer.call(__MODULE__, {:user_observation_history, owner, key, min(limit, 30)})
+  end
+
+  def user_observation_history(_, _, _), do: []
+
   @doc """
   Write an explicitly self-tagged autobiographical episode.
 
@@ -450,6 +458,20 @@ defmodule Brain.Hippocampus do
   end
 
   @impl true
+  def handle_call({:user_observation_history, owner, key, limit}, _from, state) do
+    result =
+      try do
+        Db.Episode.user_spatial_history(owner, key, limit)
+      rescue
+        _ -> []
+      catch
+        :exit, _ -> []
+      end
+
+    {:reply, result, state}
+  end
+
+  @impl true
   def handle_call({:user_event, owner, entity_key, relation}, _from, state) do
     result =
       try do
@@ -584,7 +606,31 @@ defmodule Brain.Hippocampus do
     # reads :winners, while SemanticInput typically carries :tokens instead.
     # Using the SI here silently produced an empty cue set and zero matches.
     cues = Map.get(opts, :cues) || si
-    {results, _meas, _meta} = do_recall(cues, state, opts)
+    # P-047 activates relevance-first recall. Diagnostic comparisons remain
+    # session-scoped; the existing live provenance and scope contracts are unchanged.
+    shadow_enabled = Map.get(state.opts, :relevance_shadow_enabled, true) == true
+    shadow_opts =
+      opts
+      |> Map.put(:relevance_shadow, shadow_enabled)
+      |> Map.put(:relevance_shadow_session, Map.get(si, :session_id))
+
+    {results, _meas, meta} = do_recall(cues, state, shadow_opts)
+
+    receipt =
+      cond do
+        not shadow_enabled ->
+          %{version: 2, status: :disabled, live_algorithm: Map.get(meta, :live_algorithm, :backend_specific)}
+
+        true ->
+          Map.get(meta, :relevance_shadow, %{
+            version: 2, status: :backend_not_observed,
+            live_algorithm: Map.get(meta, :live_algorithm, :backend_specific)
+          })
+      end
+
+    # Retain only the latest bounded comparison for diagnostics. The selected
+    # live results below follow the existing evidence attachment path.
+    state = Map.put(state, :last_relevance_shadow, receipt)
 
     episodes =
       results
@@ -593,11 +639,37 @@ defmodule Brain.Hippocampus do
     evidence = Map.get(si, :evidence, %{}) || %{}
     si2 = Map.put(si, :evidence, Map.put(evidence, :episodes, episodes))
 
+    si2 =
+      if Map.get(opts, :surface_shadow) == true do
+        receipt =
+          Brain.Hippocampus.SurfaceRecall.observe(
+            Map.get(si, :sentence), Map.get(si, :session_id),
+            state.window, length(episodes)
+          )
+          |> Brain.Hippocampus.SurfaceRecall.receipt()
+
+        Map.put(si2, :hippocampal_recall_shadow, receipt)
+      else
+        si2
+      end
+
     {:reply, si2, state}
   end
 
   @impl true
   def handle_call({:configure, opts}, _from, state) do
+    opts =
+      if Map.has_key?(opts, :relevance_shadow_weight) and not Map.has_key?(opts, :relevance_weight) do
+        Map.put(opts, :relevance_weight, Map.get(opts, :relevance_shadow_weight))
+      else
+        opts
+      end
+
+    opts =
+      if Map.has_key?(opts, :relevance_weight),
+        do: Map.update!(opts, :relevance_weight, &Brain.Hippocampus.Scoring.relevance_weight/1),
+        else: opts
+
     state1 = Map.update!(state, :opts, &Config.merge_opts(&1, opts))
     {:reply, :ok, state1}
   end
@@ -836,17 +908,12 @@ defmodule Brain.Hippocampus do
       try do
         rows = Db.Episode.recent(@boot_warm_limit)
         keep = Map.get(state, :window_keep, 300)
-        window0 = Map.get(state, :window, [])
-
         window1 =
           rows
-          |> Enum.reverse()
-          |> Enum.reduce(window0, fn row, win ->
-            ep = db_row_to_episode(row)
-            Window.append_or_refresh_head(win, ep, keep)
-          end)
+          |> Enum.map(&db_row_to_episode/1)
+          |> Window.restore_persisted(keep)
 
-        Logger.info("[Hippocampus] warm_start loaded=#{length(rows)} keep=#{keep}")
+        Logger.info("[Hippocampus] warm_start loaded=#{length(window1)} rows=#{length(rows)} keep=#{keep}")
         {:ok, Map.put(state, :window, window1)}
       rescue
         e ->
@@ -954,6 +1021,10 @@ defmodule Brain.Hippocampus do
     min_jaccard = Map.get(opts, :min_jaccard, state.opts.min_jaccard)
     half_life_ms = Map.get(opts, :half_life_ms, state.opts.half_life_ms)
     scope = Map.get(opts, :scope)
+    relevance_weight =
+      Map.get(opts, :relevance_weight,
+        Map.get(opts, :relevance_shadow_weight,
+          Map.get(state.opts, :relevance_weight, Map.get(state.opts, :relevance_shadow_weight, 0.85))))
 
     base_meta = %{
       source: source,
@@ -998,7 +1069,10 @@ defmodule Brain.Hippocampus do
             half_life_ms: half_life_ms,
             min_jaccard: min_jaccard,
             scope: scope,
-            ignore_head: ignore_head
+            ignore_head: ignore_head,
+            relevance_shadow: Map.get(opts, :relevance_shadow, false),
+            relevance_shadow_session: Map.get(opts, :relevance_shadow_session),
+            relevance_weight: relevance_weight
           )
 
         db_results =
@@ -1048,7 +1122,10 @@ defmodule Brain.Hippocampus do
             half_life_ms: half_life_ms,
             min_jaccard: min_jaccard,
             scope: scope,
-            ignore_head: ignore_head
+            ignore_head: ignore_head,
+            relevance_shadow: Map.get(opts, :relevance_shadow, false),
+            relevance_shadow_session: Map.get(opts, :relevance_shadow_session),
+            relevance_weight: relevance_weight
           )
 
         {results, meas, Map.merge(base_meta, dbg_meta)}
@@ -1185,12 +1262,15 @@ defmodule Brain.Hippocampus do
       window: [],
       last: nil,
       last_at: nil,
+      last_relevance_shadow: %{version: 2, mode: :live_relevance_first, status: :not_observed},
       opts: %{
         window_keep: defaults.window_keep,
         half_life_ms: defaults.half_life_ms,
         recall_limit: defaults.recall_limit,
         min_jaccard: defaults.min_jaccard,
-        recall_source: defaults.recall_source
+        recall_source: defaults.recall_source,
+        relevance_shadow_enabled: true,
+        relevance_weight: 0.85
       }
     }
   end

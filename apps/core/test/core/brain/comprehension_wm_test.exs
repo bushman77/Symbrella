@@ -302,5 +302,262 @@ defmodule Core.Brain.ComprehensionWMTest do
 
     no_context = %{session_id: sid, sentence: "What about each?", trace: []}
     assert WMComprehension.recall(no_context, comprehension_wm?: false) == no_context
+  end 
+  test "WM carries an established conversation subject into a year follow-up" do
+    sid = session()
+    id = frame_id(sid)
+    on_exit(fn -> Brain.defocus(id) end)
+
+    initial = %{
+      session_id: sid,
+      sentence: "can you give me te detils of the Ukranian - Russian war?",
+      intent: :ask,
+      comprehension: %{recognized_topics: [], understood: [], uncertain: [], degraded?: true},
+      trace: []
+    }
+    assert %{topic: "the Ukranian - Russian war", verification: :conversation_context_only} =
+             WMComprehension.context_from(initial, initial.comprehension)
+
+    stored = WMComprehension.store(initial, comprehension_wm?: true)
+    assert stored.wm_context.topic == "the Ukranian - Russian war"
+    recalled = WMComprehension.recall(
+      %{session_id: sid, sentence: "how about in 2026?", trace: []},
+      comprehension_wm?: true
+    )
+
+    assert recalled.wm_context.topic == "the Ukranian - Russian war"
+    following = Map.put(recalled, :comprehension,
+      %{recognized_topics: [], understood: [], uncertain: ["2026"], degraded?: true})
+    context = WMComprehension.context_from(following, following.comprehension)
+    assert context.topic == "the Ukranian - Russian war"
+    assert context.topic_source == :same_session_wm
+    assert context.temporal_reference.year == 2026
+    assert context.verification == :conversation_context_only
+  end
+  test "live current-events wording establishes attention subject and sustains it into 2026" do
+    sid = session()
+    id = frame_id(sid)
+    on_exit(fn -> Brain.defocus(id) end)
+
+    user_text = "what can you tell me about the Ukranian - Russian war as of current"
+    first = %{
+      session_id: sid,
+      sentence: user_text,
+      intent: :ask_info,
+      comprehension: %{recognized_topics: [], understood: [], uncertain: [], degraded?: true},
+      trace: []
+    }
+
+    assert %{topic: "the Ukranian - Russian war",
+             focus_transition: :select,
+             verification: :conversation_context_only} =
+             WMComprehension.context_from(first, first.comprehension)
+
+    saved = WMComprehension.store(first, comprehension_wm?: true)
+    assert saved.wm_context.attention.salience == 1.0
+    assert saved.wm_context.attention.goal_terms == ["the Ukranian - Russian war"]
+    assert saved.wm_context.attention.transition == :select
+
+    followup =
+      WMComprehension.recall(
+        %{session_id: sid, sentence: "how about in 2026?", trace: []},
+        comprehension_wm?: true
+      )
+      |> Map.put(:comprehension, first.comprehension)
+
+    assert followup.wm_context.topic == "the Ukranian - Russian war"
+    continued = WMComprehension.store(followup, comprehension_wm?: true)
+    assert continued.wm_context.topic == "the Ukranian - Russian war"
+    assert continued.wm_context.focus_transition == :sustain
+    assert continued.wm_context.temporal_reference.year == 2026
+    assert continued.wm_context.attention.salience == 1.0
+  end
+
+  test "can you tell me about supports an independent subject" do
+    c = %{recognized_topics: [], understood: [], uncertain: [], degraded?: false}
+
+    for sentence <- [
+          "Can you tell me about Elixir?",
+          "What could you tell me about Elixir?",
+          "Would you please tell me about Elixir?"
+        ] do
+      assert %{topic: "Elixir", focus_transition: :select} =
+               WMComprehension.context_from(%{sentence: sentence}, c)
+    end
+  end
+
+  test "live negotiation follow-ups keep parent focus and explicit Elixir switch clears it" do
+    sid = session()
+    on_exit(fn -> Brain.defocus(frame_id(sid)) end)
+    comprehension = %{
+      recognized_topics: [], understood: [], uncertain: [], degraded?: true
+    }
+
+    initial = %{
+      session_id: sid,
+      sentence: "what can you tell me about the Ukraine - Russia war as of current",
+      comprehension: comprehension,
+      trace: []
+    }
+
+    selected = WMComprehension.store(initial, comprehension_wm?: true)
+    assert selected.wm_context.topic == "the Ukraine - Russia war"
+    assert selected.wm_context.current_events? == true
+    assert selected.wm_context.focus_transition == :select
+
+    negotiate =
+      %{session_id: sid, sentence: "What about peace negotiations?", trace: []}
+      |> WMComprehension.recall(comprehension_wm?: true)
+      |> Map.put(:comprehension, comprehension)
+      |> WMComprehension.store(comprehension_wm?: true)
+
+    assert negotiate.wm_context.topic == "the Ukraine - Russia war"
+    assert negotiate.wm_context.subtopic == "peace negotiations"
+    assert negotiate.wm_context.current_events? == true
+    assert negotiate.wm_context.focus_transition == :sustain
+    assert negotiate.wm_context.attention.salience == 1.0
+    assert negotiate.wm_context.attention.goal_terms ==
+             ["the Ukraine - Russia war", "peace negotiations"]
+
+    continued =
+      %{session_id: sid, sentence: "Tell me more about those negotiations.", trace: []}
+      |> WMComprehension.recall(comprehension_wm?: true)
+      |> Map.put(:comprehension, comprehension)
+      |> WMComprehension.store(comprehension_wm?: true)
+
+    assert continued.wm_context.topic == "the Ukraine - Russia war"
+    assert continued.wm_context.subtopic == "peace negotiations"
+    assert continued.wm_context.focus_transition == :sustain
+    assert continued.wm_context.attention.salience == 1.0
+
+    changed =
+      %{session_id: sid, sentence: "Let's talk about Elixir programming instead.", trace: []}
+      |> WMComprehension.recall(comprehension_wm?: true)
+      |> Map.put(:comprehension, comprehension)
+      |> WMComprehension.store(comprehension_wm?: true)
+
+    assert changed.wm_context.topic == "Elixir programming"
+    assert changed.wm_context.subtopic == nil
+    assert changed.wm_context.focus_transition == :shift
+    assert changed.wm_context.current_events? == false
+    assert changed.wm_context.attention.salience == 1.0
+  end
+
+  test "unestablished subtopic references do not invent a session subject" do
+    comprehension = %{recognized_topics: [], understood: [], uncertain: [], degraded?: true}
+    context = WMComprehension.context_from(
+      %{sentence: "Tell me more about those negotiations."}, comprehension
+    )
+
+    assert context.topic == nil
+    assert context.subtopic == nil
+    assert context.focus_transition == :none
+  end
+
+  test "user typo tell mee still seeds same-session news focus and grounded follow-up route" do
+    sid = session()
+    on_exit(fn -> Brain.defocus(frame_id(sid)) end)
+    summary = %{recognized_topics: [], understood: [], uncertain: [], degraded?: true}
+
+    initial =
+      %{session_id: sid, sentence:
+        "what can you tell mee about the Ukraine - Russia war as of current",
+        comprehension: summary, trace: []}
+      |> WMComprehension.store(comprehension_wm?: true)
+
+    assert initial.wm_context.topic == "the Ukraine - Russia war"
+    assert initial.wm_context.current_events? == true
+    assert initial.wm_context.focus_transition == :select
+    assert initial.wm_context.attention.goal_terms == ["the Ukraine - Russia war"]
+    assert initial.wm_context.attention.salience == 1.0
+
+    followup =
+      %{session_id: sid, sentence: "What about peace negotiations?", trace: []}
+      |> WMComprehension.recall(comprehension_wm?: true)
+      |> Map.put(:comprehension, summary)
+      |> WMComprehension.store(comprehension_wm?: true)
+
+    assert followup.wm_context.topic == "the Ukraine - Russia war"
+    assert followup.wm_context.subtopic == "peace negotiations"
+    assert followup.wm_context.focus_transition == :sustain
+    assert followup.wm_context.attention.salience == 1.0
+
+    response_context = Core.Response.Context.from_si(followup)
+    assert %{request_type: :current_events, relation: :current_events,
+             trigger: :wm_topic_followup,
+             query: "the Ukraine - Russia war peace negotiations"} =
+             Core.Tools.WebRetrieval.route_for(response_context)
+  end
+
+  test "named public popularity trend is an active current-events focus" do
+    summary = %{recognized_topics: [], understood: [], uncertain: [], degraded?: true}
+    context =
+      WMComprehension.context_from(
+        %{sentence: "can you tell me about Donald Trumps popularity and why it is changing"},
+        summary
+      )
+
+    assert context.topic == "Donald Trumps popularity and why it is changing"
+    assert context.current_events? == true
+    assert context.focus_transition == :select
+  end
+
+  test "attention is scoped to the WM admission, scored, and exposed in its context" do
+    assert is_pid(Process.whereis(Brain))
+    sid = session()
+    id = frame_id(sid)
+    on_exit(fn -> Brain.defocus(id) end)
+
+    original_attention = Brain.snapshot_wm().attention
+    telemetry_id = "wm-attention-#{System.unique_integer([:positive])}"
+
+    :ok = :telemetry.attach(
+      telemetry_id,
+      [:core, :wm, :attention],
+      fn event, measures, meta, pid -> send(pid, {event, measures, meta}) end,
+      self()
+    )
+    on_exit(fn -> :telemetry.detach(telemetry_id) end)
+
+    initial = %{
+      session_id: sid,
+      sentence: "Tell me about the Pacific Ocean",
+      intent: :ask,
+      comprehension: %{recognized_topics: [], understood: [], uncertain: [], degraded?: false},
+      trace: []
+    }
+
+    stored = WMComprehension.store(initial, comprehension_wm?: true)
+    assert stored.wm_context.focus_transition == :select
+    assert stored.wm_context.attention.scope == :session
+    assert stored.wm_context.attention.salience == 1.0
+    assert stored.wm_context.attention.goal_terms == ["the Pacific Ocean"]
+    assert_receive {[:core, :wm, :attention],
+                    %{salience: 1.0, goals: 1},
+                    %{scope: :session, transition: :select,
+                      decision: :admitted, factual_authority?: false}}
+
+    assert %{payload: %{context: context}} =
+             Enum.find(Brain.snapshot_wm().wm, &(&1.id == id))
+    assert context.topic == "the Pacific Ocean"
+    assert context.attention.salience == 1.0
+    assert Brain.snapshot_wm().attention == original_attention
+
+    recalled = WMComprehension.recall(
+      %{session_id: sid, sentence: "okay", trace: []}, comprehension_wm?: true)
+
+    continued = Map.put(recalled, :comprehension, initial.comprehension)
+    assert WMComprehension.context_from(continued, continued.comprehension).focus_transition ==
+             :sustain
+
+    changed = %{continued | sentence: "Tell me about Elixir"}
+    changed_ctx = WMComprehension.context_from(changed, changed.comprehension)
+    assert changed_ctx.topic == "Elixir"
+    assert changed_ctx.focus_transition == :shift
+
+    unrelated = %{continued | sentence: "Please close the window"}
+    released = WMComprehension.context_from(unrelated, unrelated.comprehension)
+    assert released.topic == nil
+    assert released.focus_transition == :release
   end
 end

@@ -1,6 +1,12 @@
 # P-201 — Tokenizer defaults (test): words-only, no char-grams
 import Config
+# Preserve existing model-agnostic prompt contracts in tests.
+config :core, :response_prompt_profile, :default
 config :brain, :ml_enabled, false
+
+# Keep the permanently supervised visual region inert in the test environment.
+# Individual visual-cortex tests start an isolated enabled process.
+config :brain, Brain.Visual.Cortex, enabled?: false
 
 config :db, Db.Repo,
   pool: Ecto.Adapters.SQL.Sandbox,
@@ -38,6 +44,9 @@ config :swoosh, :api_client, false
 # LLM runner (disabled unless a test opts in)
 # -------------------------------
 config :llm, Llm,
+  chat_format: :openai,
+  n_gpu_layers: 0,
+  temperature: 0.4,
   auto_start_on_boot?: false,
   allow_lazy_start?: false,
   auto_restart_on_crash?: false,

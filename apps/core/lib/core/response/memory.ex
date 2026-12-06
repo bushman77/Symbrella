@@ -11,7 +11,11 @@ defmodule Core.Response.Memory do
   alias Core.Response.ConversationRecall
   alias Core.Response.SpatialDialogue
   alias Core.Response.EpisodicMemory
+  alias Core.Response.UserLexicalMemory
+  alias Core.Discourse.Ledger
   alias Core.Semantic.EpisodicProjection
+  alias Core.Semantic.TemporalActivityRecall
+  alias Core.Semantic.ReportVerification
 
   @memory_recall_event [:core, :response, :memory_recall]
 
@@ -27,11 +31,62 @@ defmodule Core.Response.Memory do
       extracted_name: extract_user_name(text_in),
       remember_fact: extract_remember_fact(text_in),
       direct_fact: extract_direct_fact(text_in),
-      fact_query_key: extract_fact_query_key(text_in)
+      fact_query_key: extract_fact_query_key(text_in),
+      semantic_context: Map.take(si, [:sentence, :tokens, :sentence_signatures,
+        :sentence_meaning, :provisional_interpretation, :discourse_reference])
     })
   end
 
   def reply(_), do: nil
+
+  @doc """
+  A lexical query with an *explicitly unresolved* term must not be handed
+  to the model as though a definition had been verified. This path is only
+  used when exact owner-scoped user-definition recall has already missed,
+  and the completed SI itself reports lexical uncertainty. Known terms,
+  unsupported arbitrary name guesses, and questions with no such evidence
+  stay in the ordinary response pipeline.
+  """
+  @spec unresolved_lexical_reply(map(), String.t(), term(), atom(), number()) ::
+          {atom(), String.t(), map()} | nil
+  def unresolved_lexical_reply(%{} = si, text_in, session_id, intent0, conf)
+      when is_binary(text_in) do
+    comprehension = Map.get(si, :comprehension, %{})
+    unresolved =
+      if is_map(comprehension),
+        do: Map.get(comprehension, :unresolved, []),
+        else: []
+
+    term = UserLexicalMemory.query_term(text_in)
+
+    if is_binary(term) and
+         Map.get(si, :sentence) == text_in and
+         (Map.get(si, :source) == :user or
+           (Map.get(si, :source) == :prod and
+              Map.get(si, :experience_origin) == :user_turn)) and
+         is_map(comprehension) and Map.get(comprehension, :degraded?) == true and
+         Enum.any?(List.wrap(unresolved),
+           &(is_binary(&1) and String.downcase(String.trim(&1)) == term)) do
+      answer =
+        "I don't have a verified meaning for \"#{term}\" or a previous " <>
+          "user-provided definition I can retrieve. What do you mean by it?"
+
+      finish_reply(session_id, text_in, answer, %{
+        action: :lexical_uncertainty,
+        response_source: :symbolic_unresolved,
+        memory_source: :unavailable,
+        verification: :unverified,
+        retrieval_found?: false,
+        session_id: session_id,
+        intent_original: intent0,
+        confidence: conf
+      })
+    else
+      nil
+    end
+  end
+
+  def unresolved_lexical_reply(_, _, _, _, _), do: nil
 
   @doc "Acknowledge only a validated event after Hippocampus confirms persistence."
   @spec acknowledge_projected(map(), term(), String.t(), atom(), number()) ::
@@ -81,6 +136,24 @@ defmodule Core.Response.Memory do
 
   def acknowledge_projected(_, _, _, _, _), do: nil
 
+  # A single lexical reply bypasses the WM attention planner on some live
+  # turns. Route only the exact proposed word through the recently issued
+  # same-session clarification ledger; leave all longer or unrelated turns
+  # to the normal response policy.
+  defp pending_bare_fuzzy_confirmation(session_id, text_in) when is_binary(text_in) do
+    case Ledger.pending_fuzzy_confirmation(session_id, text_in) do
+      {:ok, %{proposed: proposed} = request} when is_binary(proposed) ->
+        trimmed = text_in |> String.trim() |> String.downcase()
+        expected = String.downcase(proposed)
+        if trimmed in [expected, expected <> "."],
+          do: {:ok, request}, else: :not_applicable
+
+      _ -> :not_applicable
+    end
+  end
+
+  defp pending_bare_fuzzy_confirmation(_, _), do: :not_applicable
+
   @spec reply_for(map()) :: {atom(), String.t(), map()} | nil
   def reply_for(%{
         intent0: intent0,
@@ -90,13 +163,55 @@ defmodule Core.Response.Memory do
         extracted_name: extracted_name,
         remember_fact: remember_fact,
         direct_fact: direct_fact,
-        fact_query_key: fact_query_key
+        fact_query_key: fact_query_key,
+        semantic_context: semantic_context
       }) do
+    bare_confirmation = pending_bare_fuzzy_confirmation(session_id, text_in)
+    clarified_event = Core.Semantic.ClarifiedEvent.answer(session_id, text_in)
+    pending_gap = Ledger.pending_unresolved_activity(session_id, text_in)
+    temporal_activity = TemporalActivityRecall.reply(session_id, text_in)
+    report_verification = ReportVerification.reply(session_id, text_in)
     conversation_recall = ConversationRecall.reply(text_in, session_id)
     spatial_reply = SpatialDialogue.reply(text_in, session_id)
-    episodic_reply = EpisodicMemory.reply(text_in)
+    episodic_reply = EpisodicMemory.reply(text_in, session_id, semantic_context)
+    lexical_reply = UserLexicalMemory.reply(text_in)
 
     cond do
+      match?({:ok, _}, bare_confirmation) ->
+        {:ok, pending} = bare_confirmation
+        original = pending.original
+        proposed = pending.proposed
+        text =
+          "I understand your correction: you meant \"#{proposed}\" when you " <>
+            "said \"#{original}\". That resolves the word you clarified, " <>
+            "though I haven't independently verified the entire sentence."
+
+        reflection = %{
+          status: :fuzzy_clarification_confirmed,
+          provenance: :immediate_same_session_fuzzy_question,
+          source_request_seq: pending.seq,
+          original_term: original,
+          confirmed_term: proposed,
+          evidence_level: :speaker_confirmed_spelling,
+          semantic_verified?: false,
+          factual_claims?: false,
+          dictionary_learned?: false,
+          llm_called?: false
+        }
+
+        finish_reply(session_id, text_in, text, %{
+          action: :clarification_confirmation,
+          response_source: :wm_attention_fallback,
+          risk_bucket: :low,
+          response_reflection: reflection,
+          session_id: session_id,
+          intent_original: intent0,
+          confidence: conf,
+          semantic_verified?: false,
+          factual_authority?: false,
+          llm_called?: false
+        })
+
       asking_for_assistant_name?(text_in, session_id) ->
         name = SideEffects.assistant_name()
         text = "My name is #{name}."
@@ -216,6 +331,80 @@ defmodule Core.Response.Memory do
         }
 
         finish_reply(session_id, text_in, text, meta)
+
+      match?({_, _}, lexical_reply) ->
+        {text, lexical_meta} = lexical_reply
+
+        meta =
+          lexical_meta
+          |> Map.put(:session_id, session_id)
+          |> Map.put(:intent_original, intent0)
+          |> Map.put(:confidence, conf)
+
+        finish_reply(session_id, text_in, text, meta)
+
+      # A revalidated, speaker-attributed event frame supplies the requested predicate or location
+      # role before older user-episode or spatial memories are considered.
+      # The original utterance and lexical senses remain unchanged.
+      match?({:ok, _, _}, clarified_event) ->
+        {:ok, response, frame_meta} = clarified_event
+
+        meta =
+          frame_meta
+          |> Map.put(:session_id, session_id)
+          |> Map.put(:intent_original, intent0)
+          |> Map.put(:confidence, conf)
+
+        finish_reply(session_id, text_in, response, meta)
+
+      # The newest same-session statement says this actor's action is
+      # unresolved. An older owner-wide episode (e.g. "sitting") must not
+      # answer as if it described the current sentence. Do not guess a
+      # corrected predicate; require speaker clarification.
+      match?({:ok, _}, pending_gap) -> 
+        {:ok, %{actor: actor, unresolved_predicate: term}} = pending_gap
+
+        text =
+          ~s|I haven't resolved what "#{term}" means in your latest description of the #{actor}. Could you clarify that word?|
+
+        finish_reply(session_id, text_in, text, %{
+          action: :clarify,
+          memory_source: :same_session_unresolved_predicate,
+          response_source: :symbolic_unresolved,
+          retrieval_found?: false,
+          semantic_verified?: false,
+          factual_authority?: false,
+          llm_called?: false,
+          session_id: session_id,
+          intent_original: intent0,
+          confidence: conf
+        })
+
+      # Confirm only an exact evidence-qualified reported event, never an
+      # actual occurrence. A missing interpretation is not a factual denial.
+      match?({:ok, _, _}, report_verification) ->
+        {:ok, response, evidence_meta} = report_verification
+
+        meta =
+          evidence_meta
+          |> Map.put(:session_id, session_id)
+          |> Map.put(:intent_original, intent0)
+          |> Map.put(:confidence, conf)
+
+        finish_reply(session_id, text_in, response, meta)
+
+      # Prefer a revalidated same-session report timeline over stale owner-wide
+      # spatial memory when a question explicitly requests report time.
+      match?({:ok, _, _}, temporal_activity) ->
+        {:ok, response, event_meta} = temporal_activity
+
+        meta =
+          event_meta
+          |> Map.put(:session_id, session_id)
+          |> Map.put(:intent_original, intent0)
+          |> Map.put(:confidence, conf)
+
+        finish_reply(session_id, text_in, response, meta)
 
       match?({_, _}, spatial_reply) ->
         {text, spatial_meta} = spatial_reply
@@ -390,7 +579,23 @@ defmodule Core.Response.Memory do
       Regex.match?(~r/^(?:and )?(?:what(?:'s| is) )?yours\??$/u, normalized) and
         recent_name_exchange?(session_id)
 
-    explicit? or elliptical?
+    # Intent has already captured bounded typo repairs. Apply the same
+    # lexical repair at this *identity retrieval* boundary, but only for an
+    # exact, complete assistant-name question. Never repair open-ended text,
+    # silently change the original turn, or invent LIFG sense evidence.
+    fuzzy = Core.Text.Fuzzy.interpret(text)
+
+    corrected_identity? =
+      case Map.get(fuzzy, :corrections, []) do
+        [%{replacement: "name", confidence: correction_conf}]
+        when is_number(correction_conf) and correction_conf >= 0.85 ->
+          Regex.match?(~r/^what(?:'s| is) your [\p{L}]+\??$/u, normalized) and
+            Regex.match?(~r/^what(?:'s| is) your name\??$/u, fuzzy.text)
+        _ ->
+          false
+      end
+
+    explicit? or elliptical? or corrected_identity?
   end
 
   def asking_for_assistant_name?(_, _), do: false

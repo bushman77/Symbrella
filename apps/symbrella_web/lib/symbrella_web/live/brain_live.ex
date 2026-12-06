@@ -19,7 +19,11 @@ defmodule SymbrellaWeb.BrainLive do
   use SymbrellaWeb, :live_view
 
   alias SymbrellaWeb.BrainHTML
+  alias SymbrellaWeb.Components.Brain.NeuralAtlas
+  alias SymbrellaWeb.Components.Brain.AtlasEvidence
   alias SymbrellaWeb.BrainRuntime
+  alias SymbrellaWeb.SocialBrainActivity
+  alias SymbrellaWeb.CognitiveTraceStore
   alias SymbrellaWeb.Components.Brain.ActivationTrend
   alias SymbrellaWeb.Region.Registry, as: RegionRegistry
   alias SymbrellaWeb.BrainLive.MoodHud
@@ -28,6 +32,8 @@ defmodule SymbrellaWeb.BrainLive do
   import SymbrellaWeb.BrainLive.MoodHud, only: [mood_hud: 1]
 
   @blackboard_topic "brain:blackboard"
+  @social_topic "brain:social"
+  @cognitive_trace_topic "brain:cognitive_trace"
   @hud_topics ~w(brain:clock brain:intent brain:mood brain:lifg brain:wm)
   @refresh_ms 500
 
@@ -56,17 +62,28 @@ defmodule SymbrellaWeb.BrainLive do
       |> assign_new(:auto, fn -> false end)
       |> assign_new(:clock, fn -> %{} end)
       |> assign_new(:svg_base, fn -> load_brain_svg() end)
+      |> assign_new(:brain_view, fn -> :atlas end)
+      |> assign_new(:atlas_nodes, fn -> NeuralAtlas.regions() end)
+      |> assign_new(:atlas_layer, fn -> :conceptual end)
+      |> assign_new(:atlas_display, fn -> :graph end)
+      |> assign_new(:atlas_dependencies, fn -> AtlasEvidence.dependencies(NeuralAtlas.regions()) end)
+      |> assign_new(:atlas_events, fn -> [] end)
+      |> assign_new(:atlas_bus_events, fn -> [] end)
+      |> assign_new(:cognitive_traces, fn -> CognitiveTraceStore.latest() end)
+      |> assign_new(:atlas_trace_id, fn -> nil end)
       |> assign_new(:bb_filter, fn -> "" end)
       |> assign_new(:wm, fn -> %{} end)
       |> assign_new(:activation_samples, fn -> [] end)
+      |> assign_new(:social_activity, fn -> SocialBrainActivity.latest() end)
       |> MoodHud.seed()
-      |> assign(:all_status, collect_all_region_status())
       |> maybe_seed_intent_from_brain()
       |> refresh_selected()
 
     socket =
       if connected?(socket) do
         :ok = Bus.subscribe(@blackboard_topic)
+        :ok = Bus.subscribe(@social_topic)
+        :ok = Bus.subscribe(@cognitive_trace_topic)
         Enum.each(@hud_topics, &Bus.subscribe/1)
         :timer.send_interval(@refresh_ms, :refresh_selected)
 
@@ -98,13 +115,101 @@ defmodule SymbrellaWeb.BrainLive do
       <div id="brain-report-root">
         {BrainHTML.brain(assigns)}
 
+        <section id="brain-social-activity"
+          data-brain-report-section="Social Cognitive Processing"
+          class="mx-4 my-5 rounded-xl border border-cyan-400/25 bg-zinc-950 p-4 text-zinc-100 sm:mx-6">
+          <h2 class="text-lg font-semibold text-cyan-200">Social cognitive processing</h2>
+          <p class="mt-1 text-sm text-zinc-400">
+            Colony analysis requests bounded, real Brain.Cell stimulation.
+            Stimulus counts do not prove activation reports were received; the live neuron chart
+            reflects only observations captured while this page was open. No memory or synaptic learning is performed.
+          </p>
+          <%= if @social_activity do %>
+            <div id="brain-social-metrics" class="mt-3 grid grid-cols-2 gap-3 text-sm sm:grid-cols-3">
+              <p>Sentences inspected: <strong>{@social_activity.segments}</strong></p>
+              <p>LIFG choices: <strong>{@social_activity.lifg_choices}</strong></p>
+              <p>ATL winners: <strong>{@social_activity.atl_winners}</strong></p>
+              <p :if={is_map(Map.get(@social_activity, :analyzed_target))}>
+                Last analyzed piece:
+                <strong>{@social_activity.analyzed_target.label}</strong>
+              </p>
+              <p>Neuron stimuli issued: <strong>{Map.get(@social_activity, :neuron_stimuli_issued, 0)}</strong></p>
+              <p>Observation enabled and stimulated:
+                <strong>{get_in(@social_activity, [:neuron_observation_statuses, :stimuli_issued]) || 0} sentences</strong>
+              </p>
+              <p>Observation disabled:
+                <strong>{get_in(@social_activity, [:neuron_observation_statuses, :disabled]) || 0} sentences</strong>
+              </p>
+              <p>Brain unavailable:
+                <strong>{get_in(@social_activity, [:neuron_observation_statuses, :brain_unavailable]) || 0} sentences</strong>
+              </p>
+              <p>No attested neuron targets:
+                <strong>{get_in(@social_activity, [:neuron_observation_statuses, :no_attested_targets]) || 0} sentences</strong>
+              </p>
+              <p :if={is_integer(Map.get(@social_activity, :runtime_active_neurons_at_completion))}>
+                Runtime neurons active at completion (all sources):
+                <strong>{@social_activity.runtime_active_neurons_at_completion}</strong>
+              </p>
+              <p>Supported meanings: <strong>{@social_activity.supported_interpretations}</strong></p>
+              <p :if={Map.has_key?(@social_activity, :weak_lifg_choices)}>
+                Weak LIFG selections: <strong>{@social_activity.weak_lifg_choices}</strong>
+              </p>
+              <p :if={Map.has_key?(@social_activity, :low_margin_choices)}>
+                Low-margin selections: <strong>{@social_activity.low_margin_choices}</strong>
+              </p>
+              <p>Sources sampled: <strong>{@social_activity.participants}</strong></p>
+              <p>Evidence links: <strong>{@social_activity.relations}</strong></p>
+            </div>
+            <div :if={is_map(Map.get(@social_activity, :source_breakdown))}
+              id="brain-social-source-breakdown"
+              class="mt-4 grid gap-3 sm:grid-cols-2">
+              <section id="brain-social-original-post"
+                class="space-y-1 rounded border border-emerald-400/25 p-3 text-sm">
+                <h3 class="font-semibold text-emerald-200">Original post</h3>
+                <p>Sentences: <strong>{@social_activity.source_breakdown.original_post.sentences}</strong></p>
+                <p>LIFG / ATL: <strong>{@social_activity.source_breakdown.original_post.lifg_choices} /
+                  {@social_activity.source_breakdown.original_post.atl_winners}</strong></p>
+                <p>Neuron stimuli: <strong>{@social_activity.source_breakdown.original_post.neuron_stimuli}</strong></p>
+                <p>Supported sentences: <strong>{@social_activity.source_breakdown.original_post.interpreted_sentences}</strong></p>
+              </section>
+              <section id="brain-social-replies"
+                class="space-y-1 rounded border border-cyan-400/25 p-3 text-sm">
+                <h3 class="font-semibold text-cyan-200">Replies</h3>
+                <p>Sentences: <strong>{@social_activity.source_breakdown.replies.sentences}</strong></p>
+                <p>LIFG / ATL: <strong>{@social_activity.source_breakdown.replies.lifg_choices} /
+                  {@social_activity.source_breakdown.replies.atl_winners}</strong></p>
+                <p>Neuron stimuli: <strong>{@social_activity.source_breakdown.replies.neuron_stimuli}</strong></p>
+                <p>Supported sentences: <strong>{@social_activity.source_breakdown.replies.interpreted_sentences}</strong></p>
+                <div :for={reply <- Map.get(@social_activity, :reply_breakdown, [])}
+                  class="mt-2 border-t border-white/10 pt-2 text-xs text-zinc-300">
+                  <p class="font-medium">Reply {reply.reply_index}</p>
+                  <p>{reply.metrics.sentences} sentences · {reply.metrics.neuron_stimuli} stimuli ·
+                    {reply.metrics.interpreted_sentences} supported meanings</p>
+                </div>
+              </section>
+            </div>
+            <div :if={map_size(Map.get(@social_activity, :structural_reasons, %{})) > 0}
+              id="brain-social-structural-reasons" class="mt-3 space-y-1 text-sm">
+              <h3 class="font-semibold text-cyan-200">Structural scope observations</h3>
+              <p :for={{reason, count} <- Enum.sort(Map.get(@social_activity, :structural_reasons, %{}))}>
+                {reason}: <strong>{count}</strong> sentences
+              </p>
+              <p class="text-xs text-zinc-500">
+                Signature coverage only; private structural eligibility gates are not reproduced here.
+              </p>
+            </div>
+            <p class="mt-2 text-xs text-zinc-500">Memory-only aggregate, retained for up to five minutes.</p>
+          <% else %>
+            <p id="brain-social-idle" class="mt-3 text-sm text-zinc-400">
+              No recent Colony analysis. Open a conversation under /social and select Analyze cognition.
+            </p>
+          <% end %>
+        </section>
+
         <div data-brain-report-section="Selected Region Runtime Configuration">
           <.selected_region_status selected={@selected} status={@region_status} />
         </div>
 
-        <div data-brain-report-section="All Regions Live Status">
-          <.regions_status_grid all_status={@all_status} />
-        </div>
       </div>
 
       <!-- Compact Mood HUD overlay (extracted to MoodHud) -->
@@ -174,6 +279,55 @@ defmodule SymbrellaWeb.BrainLive do
     {:noreply, assign(socket, :selected, sel)}
   end
 
+  # Graph is the primary atlas view; list remains keyboard/touch friendly.
+  @impl true
+  def handle_event("atlas-display", %{"display" => display}, socket)
+      when display in ["graph", "list"] do
+    selected = if display == "list", do: :list, else: :graph
+    {:noreply, assign(socket, :atlas_display, selected)}
+  end
+
+  def handle_event("atlas-display", _params, socket), do: {:noreply, socket}
+
+  # Switch evidence layers without changing Brain execution.
+  @impl true
+  def handle_event("atlas-layer", %{"layer" => layer}, socket)
+      when layer in ["conceptual", "source", "dependencies", "telemetry", "bus", "trace"] do
+    selected =
+      case layer do
+        "dependencies" -> :dependencies
+        "source" -> :source
+        "telemetry" -> :telemetry
+        "bus" -> :bus
+        "trace" -> :trace
+        _ -> :conceptual
+      end
+
+    {:noreply, assign(socket, :atlas_layer, selected)}
+  end
+
+  def handle_event("atlas-layer", _params, socket), do: {:noreply, socket}
+
+  # Only switch to a trace that the bounded in-memory observer actually knows.
+  @impl true
+  def handle_event("atlas-trace", %{"id" => id}, socket) do
+    if Enum.any?(socket.assigns.cognitive_traces, &(&1.trace_id == id)) do
+      {:noreply, assign(socket, :atlas_trace_id, id)}
+    else
+      {:noreply, socket}
+    end
+  end
+
+  def handle_event("atlas-trace", _params, socket), do: {:noreply, socket}
+
+  # Preserve the anatomical diagram and all current live diagnostics.
+  @impl true
+  def handle_event("brain-view", %{"view" => "atlas"}, socket),
+    do: {:noreply, assign(socket, :brain_view, :atlas)}
+
+  def handle_event("brain-view", %{"view" => "anatomy"}, socket),
+    do: {:noreply, assign(socket, :brain_view, :anatomy)}
+
   @impl true
   def handle_event("refresh", _params, socket) do
     send(self(), :refresh_selected)
@@ -222,6 +376,19 @@ defmodule SymbrellaWeb.BrainLive do
 
   @impl true
   def handle_info({:brain_bus, env}, socket), do: handle_blackboard(env, socket)
+
+  # Only sanitized stage metadata from the supervised in-memory observer.
+  @impl true
+  def handle_info({:cognitive_trace_updated, _trace}, socket) do
+    {:noreply, assign(socket, :cognitive_traces, CognitiveTraceStore.latest())}
+  end
+
+  # A live observation of the isolated external semantic pipeline; do not
+  # mutate region snapshots or attribute this to actual neuron activation.
+  @impl true
+  def handle_info({:social_cognition, activity}, socket) do
+    {:noreply, assign(socket, :social_activity, activity)}
+  end
 
   # HUD topics
   @impl true
@@ -288,10 +455,10 @@ defmodule SymbrellaWeb.BrainLive do
       try do
         defn = RegionRegistry.defn(region_key)
 
-        cond do
-          is_map(defn) and Map.has_key?(defn, :__struct__) -> Map.from_struct(defn)
-          is_map(defn) -> defn
-          true -> %{}
+        case defn do
+          %_{} = structure -> Map.from_struct(structure)
+          %{} = map -> map
+          _ -> %{}
         end
       rescue
         _ -> %{}
@@ -349,10 +516,6 @@ defmodule SymbrellaWeb.BrainLive do
 
   defp normalize_self_portrait(other), do: %{value: other}
 
-  # ---- All-regions aggregation ----------------------------------------------
-
-  defp collect_all_region_status, do: BrainRuntime.all_region_status()
-
   # ---------------------------------------------------------------------------
   # Render helpers (panels)
   # ---------------------------------------------------------------------------
@@ -368,7 +531,7 @@ defmodule SymbrellaWeb.BrainLive do
       </div>
 
       <div class="rounded-xl border border-gray-200 dark:border-gray-700 p-4 bg-white/75 dark:bg-neutral-900/70">
-        <div class="grid grid-cols-1 md:grid-cols-3 gap-4 text-sm">
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-4 text-sm">
           <div>
             <div class="font-medium mb-1">Mode & Thresholds</div>
             <div>pMTG mode: {h(status_val(@status, :pmtg_mode))}</div>
@@ -394,15 +557,6 @@ defmodule SymbrellaWeb.BrainLive do
             <% end %>
           </div>
 
-          <div>
-            <div class="font-medium mb-1">Process</div>
-            <div>pid: {inspect(@status[:pid] || @status["pid"])}</div>
-            <div>queue: {h(@status[:queue] || @status["queue"])}</div>
-            <div>current: {h(@status[:current] || @status["current"])}</div>
-            <%= if rn = (@status[:registered_name] || @status["registered_name"]) do %>
-              <div>registered_name: {h(rn)}</div>
-            <% end %>
-          </div>
         </div>
       </div>
     </div>
@@ -430,7 +584,6 @@ defmodule SymbrellaWeb.BrainLive do
     |> assign(:clock, BrainRuntime.cycle_snapshot())
     |> assign(:region_status, status)
     |> assign(:self_portrait, self_portrait)
-    |> assign(:all_status, collect_all_region_status())
     |> assign(:regions, RegionRegistry.keys())
     |> assign(:region, region_meta_for(selected))
     |> maybe_assign_wm(extract_wm_any(snapshot), "snapshot")
@@ -460,56 +613,6 @@ defmodule SymbrellaWeb.BrainLive do
       socket
     end
   end
-
-  # --- All-regions status grid ----------------------------------------------
-
-  attr :all_status, :map, default: %{}
-
-  defp regions_status_grid(assigns) do
-    ~H"""
-    <div class="mt-6">
-      <div class="text-sm font-semibold text-gray-700 dark:text-gray-200 mb-2">
-        All Regions — Live Status
-      </div>
-      <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
-        <%= for {k, s} <- @all_status do %>
-          <div class="rounded-xl border border-gray-200 dark:border-gray-700 p-3 bg-white/70 dark:bg-neutral-900/70">
-            <div class="flex items-center justify-between">
-              <div class="text-sm font-medium">{RegionRegistry.label_for(k)}</div>
-              <span class={"text-xs px-2 py-0.5 rounded-full " <> status_badge_class(s[:status])}>
-                {(s[:status] || :unknown) |> to_string()}
-              </span>
-            </div>
-            <div class="mt-2 text-xs text-gray-600 dark:text-gray-400">
-              <div>pid: {inspect(s[:pid])}</div>
-              <%= if is_number(s[:queue] || s["queue"]) do %>
-                <div>queue: {s[:queue] || s["queue"]}</div>
-              <% end %>
-              <%= if s[:current] || s["current"] do %>
-                <div>current: {h(s[:current] || s["current"])}</div>
-              <% end %>
-              <%= if s[:store] && is_map(s[:store]) do %>
-                <div class="mt-1">
-                  store: size={s[:store][:size] || s[:store]["size"] || 0},
-                  pending={s[:store][:pending] || s[:store]["pending"] || 0}
-                </div>
-              <% end %>
-            </div>
-          </div>
-        <% end %>
-      </div>
-    </div>
-    """
-  end
-
-  defp status_badge_class(:down),
-    do: "bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-300"
-
-  defp status_badge_class(:unknown),
-    do: "bg-gray-100 text-gray-700 dark:bg-gray-800 dark:text-gray-300"
-
-  defp status_badge_class(_),
-    do: "bg-emerald-100 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300"
 
   defp h(v) when is_tuple(v), do: inspect(v)
   defp h(v) when is_pid(v), do: inspect(v)
@@ -705,6 +808,15 @@ defmodule SymbrellaWeb.BrainLive do
       |> maybe_refresh_wm_on_wm_update(env)
 
     bb_event = wrap_bb_event(env)
+
+    socket =
+      socket
+      |> update(:atlas_events, fn events ->
+        AtlasEvidence.capture(events, env, socket.assigns.atlas_nodes)
+      end)
+      |> update(:atlas_bus_events, fn events ->
+        AtlasEvidence.capture_bus(events, env, socket.assigns.atlas_nodes)
+      end)
 
     {:noreply,
      update(socket, :region_state, fn st ->

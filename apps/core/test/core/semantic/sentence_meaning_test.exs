@@ -75,6 +75,59 @@ defmodule Core.Semantic.SentenceMeaningTest do
     }
   end
 
+  test "COLONY-14: modal conditional question reports ATL agreement without invented meaning" do
+    roles = %{
+      wh: 0, modal: 1, subject: 2, predicate: 3,
+      condition_marker: 4, condition_subject: 5,
+      condition_copula: 6, condition_complement: 7
+    }
+
+    input = %{
+      sentence: "What would you do if you were free?",
+      tokens: [
+        %{index: 0, phrase: "What", n: 1},
+        %{index: 1, phrase: "would", n: 1},
+        %{index: 2, phrase: "you", n: 1},
+        %{index: 3, phrase: "do", n: 1},
+        %{index: 4, phrase: "if", n: 1},
+        %{index: 5, phrase: "you", n: 1},
+        %{index: 6, phrase: "were", n: 1},
+        %{index: 7, phrase: "free?", n: 1}
+      ],
+      sentence_signatures: [%{
+        id: :wh_modal_conditional_question,
+        source: :core_syntax, span: {0, 7}, roles: roles
+      }],
+      atl_slate: %{constituents: [%{
+        id: :wh_modal_conditional_question,
+        span: {0, 7}, status: :resolved, unresolved_roles: [],
+        roles: Map.new(roles, fn {name, idx} ->
+          {name, %{token_index: idx, sense_id: "test|noun|#{idx}"}}
+        end)
+      }]}
+    }
+
+    assert %{
+      status: :modal_conditional_atl_resolved,
+      atl_role_agreement: true, unresolved_roles: [],
+      semantic_composition: :not_yet_interpreted
+    } = SentenceMeaning.question_diagnostic(input)
+
+    # ATL structural resolution does not mean we have established the
+    # hypothetical proposition or author intent.
+    assert %{status: :not_yet_interpreted} = SentenceMeaning.build(input)
+
+    partial = put_in(input.atl_slate.constituents, [%{
+      id: :wh_modal_conditional_question,
+      span: {0, 7}, status: :partially_resolved,
+      unresolved_roles: [:condition_complement]
+    }])
+
+    assert %{status: :modal_conditional_roles_unresolved,
+      unresolved_roles: [:condition_complement], atl_role_agreement: false} =
+      SentenceMeaning.question_diagnostic(partial)
+  end
+
   test "produces a readable definition and structured interpretation for a verified question" do
     si = input()
     meaning = SentenceMeaning.build(si)
@@ -92,6 +145,8 @@ defmodule Core.Semantic.SentenceMeaningTest do
     assert meaning.roles.topic.surface == "Japan's railgun development"
     assert meaning.roles.topic.possession.possessor == "Japan"
     assert meaning.roles.topic.possession.grounding_status == :unverified
+    assert meaning.proposition.content.complement.argument.type == :nominal_topic
+    refute :topic_internal_structure in meaning.unresolved
     assert meaning.unresolved == [:topic_possessor_lexical_grounding]
     assert meaning.grounding.exact_lexical_meanings == :not_verified
     assert meaning.grounding.topic_facts == :not_checked
@@ -148,6 +203,9 @@ defmodule Core.Semantic.SentenceMeaningTest do
       |> get_in([:proposition, :content, :complement, :argument])
 
     assert argument.surface == "Japan's railgun development"
+    assert argument.type == :unparsed_topic
+    assert :topic_internal_structure in SentenceMeaning.build(si).unresolved
+    assert SentenceMeaning.build(si).proposition.epistemic_status == :question_not_assertion
     assert argument.head == nil
     assert argument.modifiers == []
     assert argument.source == :surface_only
@@ -254,6 +312,45 @@ defmodule Core.Semantic.SentenceMeaningTest do
     assert argument.modifiers == []
     assert argument.source == :surface_only
     assert argument.grounding_status == :unverified
+  end
+
+  test "complex WH question interprets matrix roles but does not invent an embedded assertion" do
+    sentence = "What would you look at to say the gathered had grown—and not only gotten longer?"
+    words = [
+      {0, "What"}, {1, "would"}, {2, "you"}, {3, "look"}, {4, "at"},
+      {5, "to"}, {6, "say"}, {7, "the"}, {8, "gathered"}, {9, "had"},
+      {10, "grown"}, {12, "and"}, {13, "not"}, {14, "only"},
+      {15, "gotten"}, {16, "longer?"}
+    ]
+    roles = %{wh: 0, auxiliary: 1, subject: 2, predicate: 3, preposition: 4}
+    atl_roles = Map.new(roles, fn {role, _index} ->
+      {role, %{sense_id: "#{role}|test|1"}}
+    end)
+
+    si = %{
+      sentence: sentence,
+      tokens: Enum.map(words, fn {index, surface} ->
+        %{index: index, phrase: surface, n: 1}
+      end),
+      sentence_signatures: [%{
+        id: :wh_aux_topic_question, span: {0, 16}, roles: roles
+      }],
+      atl_slate: %{constituents: [%{
+        id: :wh_aux_topic_question, status: :resolved,
+        span: {0, 16}, roles: atl_roles
+      }]}
+    }
+
+    meaning = SentenceMeaning.build(si)
+    assert meaning.status == :structurally_interpreted
+    assert meaning.speech_act == :request_information
+    assert meaning.roles.subject.surface == "you"
+    assert meaning.roles.predicate.surface == "look"
+    assert meaning.proposition.epistemic_status == :question_not_assertion
+    assert meaning.proposition.content.complement.argument.type == :unparsed_topic
+    assert meaning.proposition.content.complement.argument.source == :surface_only
+    assert :topic_internal_structure in meaning.unresolved
+    refute Map.has_key?(meaning.proposition.content.complement.argument, :asserted_event)
   end
 
   test "attaches sentence definition without changing lexical winners or claiming grounding" do

@@ -44,6 +44,8 @@ defmodule Brain.LIFG.Stage1 do
   alias Brain.LIFG.Stage1.Boundary
   alias Brain.LIFG.GrammarEvidence
   alias Brain.LIFG.SemanticControl
+  alias Brain.LIFG.UsageRegister
+  alias Brain.LIFG.PrepositionSemantics
   alias Brain.LIFG.SenseFocus
 
   @default_weights %{
@@ -146,6 +148,9 @@ defmodule Brain.LIFG.Stage1 do
 
       si1 = stamp_slates(si1, frame)
       buckets = buckets_from_si(si1, tokens)
+      # All fallback and backfill sources have already been merged here.
+      {si1, buckets} = Brain.LIFG.CandidatePruning.prune(si1, buckets,
+        Keyword.get(lifg_opts, :structural_pruning_plan, []))
       # 2) Effective knobs
       weights =
         Application.get_env(:brain, :lifg_stage1_weights, @default_weights)
@@ -236,6 +241,12 @@ defmodule Brain.LIFG.Stage1 do
           buckets: buckets,
           grammar_weight: Keyword.get(opts, :grammar_weight, 0.0),
           sense_focus?: Keyword.get(opts, :sense_focus?, true),
+          neighbor_gloss_context?:
+            Keyword.get(opts, :neighbor_gloss_context?,
+              Application.get_env(:brain, :lifg_neighbor_gloss_context?, false)) == true,
+          spatial_pp_senses?: Keyword.get(opts, :spatial_pp_senses?, false),
+          usage_register?: Keyword.get(opts, :usage_register?,
+            Application.get_env(:brain, :lifg_usage_register?, true)),
           semantic_control_opts: [
             enabled?: Keyword.get(opts, :semantic_control?,
               Application.get_env(:brain, :lifg_semantic_control?, true)),
@@ -574,7 +585,10 @@ defmodule Brain.LIFG.Stage1 do
       GrammarEvidence.prepare(Map.get(ctx, :si, %{}))
 
     ctx =
-      Map.put(ctx, :grammar_context, grammar_context)
+      ctx
+      |> Map.put(:grammar_context, grammar_context)
+      |> Map.put(:neighbor_glosses, neighbor_glosses(tokens, ctx))
+      |> Map.put(:predicate_morphology, ContextFit.predicate_morphology(Map.get(ctx, :si, %{})))
 
     acc0 = %{
       choices: [],
@@ -701,12 +715,17 @@ defmodule Brain.LIFG.Stage1 do
 
             lex0 = lex_fit(cnrm, token_phrase, token_mwe?)
 
-            context0 =
+            context_report =
               if SenseFocus.evaluate_context?(focus, c) do
-                ContextFit.score(ctx.sent, token_phrase, c)
+                ContextFit.explain(ctx.sent, token_phrase, c,
+                  neighbor_context: neighbor_context_for(ctx, tok_index, token_phrase, c, pos),
+                  predicate_morphology: if(pos == "noun" and not token_mwe?,
+                    do: Map.get(ctx.predicate_morphology, tok_index), else: nil))
               else
-                0.0
+                nil
               end
+
+            context0 = if is_map(context_report), do: context_report.score, else: 0.0
 
             rel0 =
               guess_rel_prior(c, id, token_phrase)
@@ -727,38 +746,29 @@ defmodule Brain.LIFG.Stage1 do
                 %{}
 
             lex = feat_override |> get_num(:lex_fit, lex_ctx) |> clamp01()
-            rel = feat_override |> get_num(:rel_prior, rel_ctx) |> clamp01()
+            rel =
+              feat_override
+              |> get_num(:rel_prior, rel_ctx)
+              |> Kernel.*(sense_rank_factor(id, c))
+              |> clamp01()
             act = feat_override |> get_num(:activation, act0) |> clamp01()
             intent_feat = feat_override |> get_num(:intent_bias, intent0) |> clamp01()
 
-            context_fit =
-              feat_override
-              |> get_num(:context_fit, context0)
-              |> clamp01()
-
-            # TEMPORARY DIAGNOSTIC — remove after investigation.
-            if id == "get|verb|19" do
-              IO.inspect(
-                %{
-                  token_index: tok_index,
-                  sentence: ctx.sent,
-                  candidate_id: id,
-                  calculated_context: context0,
-                  feature_override: feat_override,
-                  final_context: context_fit,
-                  definition: Safe.get(c, :definition),
-                  example: Safe.get(c, :example),
-                  candidate_keys: Map.keys(c)
-                },
-                label: "[STAGE1 CONTEXT DEBUG]",
-                limit: :infinity
-              )
-            end
+            # The live, sentence-grounded dictionary comparison is the
+            # authority for :context_fit. Some upstream candidate feature
+            # maps contain cached/zero context_fit values; allowing them to
+            # override this result silently discards definition evidence.
+            #
+            # SenseFocus-skipped alternatives stay at zero as intended; an
+            # upstream override must not bypass the adjudicated POS budget.
+            candidate_context_override = get_num(feat_override, :context_fit, 0.0)
+            context_fit = clamp01(context0)
 
             pos_bias =
               ClosedClass.closed_class_pos_bias(token_phrase, pos) +
                 PosBias.local_context(acc, tok, pos) +
-                PosBias.window(ctx, tok, pos)
+                PosBias.window(ctx, tok, pos) +
+                activity_frame_gloss_bias(ctx.si, tok, token_phrase, c)
 
             perception_bias =
               perception_candidate_bias(ctx.si, tok_index, id, ctx.perception_candidate_bias?)
@@ -789,6 +799,8 @@ defmodule Brain.LIFG.Stage1 do
               # Raw ContextFit is computed from sentence plus dictionary
               # metadata, not a candidate-supplied feature override.
               context_evidence: context0,
+              context_report: context_report,
+              candidate_context_override: candidate_context_override,
               perception_delta: perception_delta,
               hom_bump: hom_bump,
               pos_bias: pos_bias
@@ -833,7 +845,7 @@ defmodule Brain.LIFG.Stage1 do
         cereb_opts =
           kw_to_map(scope: "lifg_stage1", context_key: ctx_key, margin_tau: ctx.margin_thr)
 
-        cal_scores =
+        cerebellum_scores =
           if closed_class_slate? do
             base_scores
           else
@@ -842,7 +854,7 @@ defmodule Brain.LIFG.Stage1 do
 
         cal_scores =
           GrammarEvidence.apply(
-            cal_scores,
+            cerebellum_scores,
             ctx.grammar_context,
             tok_index,
             Map.get(ctx, :grammar_weight, 0.0)
@@ -868,10 +880,32 @@ defmodule Brain.LIFG.Stage1 do
             tok_index
           )
 
+        # A complete, dictionary-attested copular relative clause can
+        # disambiguate the existing noun complement without changing the
+        # candidate slate, selecting a sense directly, or asserting truth.
+        cal_scores =
+          GrammarEvidence.apply_copular_relative(
+            cal_scores,
+            ctx.grammar_context,
+            tok_index
+          )
+
+        # A bounded, dictionary-attested D-N-V-D-N clause can resolve
+        # competing noun/verb POS for regular past predicates such as
+        # "verified"; this never creates a sense or overrides after selection.
+        cal_scores =
+          GrammarEvidence.apply_bounded_past_transitive(
+            cal_scores,
+            ctx.grammar_context,
+            tok_index
+          )
+
         # A mixed-POS slate is not automatically a closed-class *winner*.
         # "know" has particle and verb candidates: the particle must not
         # suppress contextual discrimination between the verb senses.
         # Preserve the older closed_class_slate? calibration/learning policy.
+        grammar_scores = cal_scores
+
         provisional_id =
           Enum.max_by(ids, &Map.get(cal_scores, &1, 0.0), fn -> nil end)
 
@@ -899,8 +933,21 @@ defmodule Brain.LIFG.Stage1 do
             SemanticControl.apply(cal_scores, scored_rows, semantic_opts)
           end
 
+        # A weak historical-register prior applies only to explicitly marked
+        # senses with an attested same-word/POS ordinary alternative. Preserve
+        # every candidate and let the original full-slate softmax decide.
+        {cal_scores, usage_register} =
+          UsageRegister.adjust(cal_scores, cand_list, ctx.sent,
+            enabled?: ctx.usage_register?)
+
+        # Experimental, opt-in semantic compatibility for attested locative
+        # PPs. Full-slate competition and all dictionary senses remain intact.
+        {cal_scores, spatial_pp} =
+          PrepositionSemantics.adjust(cal_scores, cand_list, ctx.si, tok_index,
+            enabled?: ctx.spatial_pp_senses?)
+
         logits = Enum.map(ids, &Map.get(cal_scores, &1, 0.0))
-        probs = Numeric.softmax(logits)
+        probs = logits |> apply_softmax_temperature() |> Numeric.softmax()
 
         # Keep full softmax precision for downstream probability sums and
         # decisions. Rounding each candidate to six decimals can make a valid
@@ -944,6 +991,14 @@ defmodule Brain.LIFG.Stage1 do
           end
 
         margin = Float.round(max(margin0, 0.0), 6)
+
+        # Full unrounded distribution, before reliability caps or score truncation.
+        # Preserve the old ranking/control path; metrics do not calibrate scores.
+        pruning = Map.get(ctx.si, :candidate_pruning) || %{}
+        pruned? = Enum.any?(List.wrap(Map.get(pruning, :eliminations)),
+          &(Map.get(&1, :token_index) == tok_index))
+        lexical_competition =
+          Brain.LIFG.CompetitionMetrics.measure(ranked, structurally_pruned?: pruned?)
 
         _ =
           if not closed_class_slate? and ctx.cerebellum_learn? do
@@ -1004,9 +1059,41 @@ defmodule Brain.LIFG.Stage1 do
           alt_ids: alt_ids,
           margin: margin,
           prob_margin: margin,
+          lexical_competition: lexical_competition,
           weak?: margin_weak? or low_confidence?,
           semantic_control: semantic_control,
+          usage_register: usage_register,
+          spatial_pp: spatial_pp,
           sense_focus: focus,
+          # Live production breakdown, bounded to strongest context-supported
+          # candidates. This diagnostic does not change the actual score.
+          definition_context_evidence:
+            scored_rows
+            |> Enum.filter(&(is_map(&1.context_report)))
+            |> Enum.sort_by(fn row -> {-row.context_evidence, row.id} end)
+            |> Enum.take(12)
+            |> Enum.map(fn row ->
+              %{
+                id: row.id,
+                score: row.context_evidence,
+                effective_context_fit: row.features.context_fit,
+                stale_candidate_context_fit: row.candidate_context_override,
+                base_logit: Map.get(base_scores, row.id),
+                after_cerebellum_logit: Map.get(cerebellum_scores, row.id),
+                after_grammar_logit: Map.get(grammar_scores, row.id),
+                final_logit: Map.get(cal_scores, row.id),
+                definition_role: row.context_report.definition_role,
+                matches: row.context_report.unique_matches,
+                contributions: row.context_report.contributions
+              }
+              |> then(fn ev ->
+                # P-031 diagnostic: neighbour-gloss terms, only when present.
+                case Map.get(row.context_report, :neighbor_gloss_matches) do
+                  %{} = nb -> Map.put(ev, :neighbor_gloss_matches, nb)
+                  _ -> ev
+                end
+              end)
+            end),
           margin_weak?: margin_weak?,
           low_confidence?: low_confidence?,
           reliability:
@@ -1652,7 +1739,15 @@ defmodule Brain.LIFG.Stage1 do
       lemma: lemma,
       pos: Safe.get(cell, :pos) || Safe.get(cell, "pos") || "other",
       score: Safe.get(cell, :score, cell_score_from_map(cell)),
-      features: features
+      features: features,
+      # Preserve evidence if Stage1 has to build directly from active_cells
+      # rather than the richer MWE/LTM candidate map.
+      definition: Safe.get(cell, :definition),
+      example: Safe.get(cell, :example),
+      synonyms: Safe.get(cell, :synonyms, []),
+      antonyms: Safe.get(cell, :antonyms, []),
+      semantic_atoms: Safe.get(cell, :semantic_atoms, []),
+      gram_function: Safe.get(cell, :gram_function, [])
     }
   end
 
@@ -1990,6 +2085,166 @@ defmodule Brain.LIFG.Stage1 do
 
     adj = if phrase_like?, do: 0.02, else: -0.02
     clamp01(base_pos + adj)
+  end
+
+  # P-033 (staged): inside a Core `:wh_be_activity_question` frame whose
+  # predicate is the MWE "up to" ("what are you up to?"), prefer the sense
+  # whose gloss *begins* with an activity cue ("Doing, involved in."). Gloss-
+  # driven, not an id lookup; inert without that exact frame and token.
+  @activity_gloss_cues ~w(doing involved engaged occupied busy)
+  @activity_frame_gloss_bias 0.34
+
+  # Phrase senses reach Stage1 as a *virtual* MWE token appended by
+  # Core.MWE.LIFGBridge (index = length(tokens) + k), carrying the real
+  # character span. Match the frame's predicate base token by span start,
+  # not by token index (receipt COLLAB §26.1).
+  defp activity_frame_gloss_bias(si, tok, "up to", cand) do
+    tok_start = PosBias.token_start(tok)
+    tokens = si |> Safe.get(:tokens, []) |> List.wrap()
+
+    frame? =
+      si
+      |> Safe.get(:sentence_signatures, [])
+      |> List.wrap()
+      |> Enum.any?(fn
+        %{id: :wh_be_activity_question, roles: %{predicate: p}} when is_integer(p) ->
+          Enum.any?(tokens, fn t ->
+            is_map(t) and (Safe.get(t, :n) || 1) == 1 and Safe.get(t, :index) == p and
+              PosBias.token_start(t) == tok_start
+          end)
+
+        _ ->
+          false
+      end)
+
+    if frame? and activity_gloss?(Safe.get(cand, :definition)),
+      do: @activity_frame_gloss_bias,
+      else: 0.0
+  end
+
+  defp activity_frame_gloss_bias(_si, _tok, _phrase, _cand), do: 0.0
+
+  defp activity_gloss?(definition) when is_binary(definition) do
+    first_word =
+      definition
+      |> String.downcase()
+      |> String.replace(~r/^\s*(\([^)]*\)\s*)+/u, "")
+      |> String.split(~r/[^\p{L}]+/u, trim: true)
+      |> List.first()
+
+    first_word in @activity_gloss_cues
+  end
+
+  defp activity_gloss?(_), do: false
+
+  # P-031: neighbour-gloss context (extended-Lesk style).
+  #
+  # For each content token, collect the definitions of its first
+  # @neighbor_senses_per_token Wiktionary senses (lowest sense number; the
+  # numbering follows Wiktionary order per POS, Db.Jsonl.Populate). Function /
+  # closed-class candidates, synthetic tag-0 entries and fallbacks are
+  # excluded. A target token later receives the glosses of every *other*
+  # token whose phrase differs from its own. ContextFit weighs these at half
+  # strength and never lets them displace literal sentence evidence.
+  #
+  # Off unless `config :brain, :lifg_neighbor_gloss_context?, true` or the
+  # Stage1.run/2 option `neighbor_gloss_context?: true`.
+  @neighbor_senses_per_token 2
+  @neighbor_function_pos ~w(interjection pronoun determiner article auxiliary preposition conjunction particle)
+
+  defp neighbor_glosses(tokens, ctx) do
+    if Map.get(ctx, :neighbor_gloss_context?, false) == true do
+      buckets = Map.get(ctx, :buckets, %{})
+
+      tokens
+      |> Enum.map(fn tok ->
+        idx = token_index(tok, 0)
+        phrase = tok |> token_raw_phrase() |> norm()
+
+        glosses =
+          buckets
+          |> Map.get(idx, [])
+          |> Enum.map(&Safe.to_plain/1)
+          |> Enum.filter(&is_map/1)
+          |> Enum.flat_map(fn c ->
+            id = to_string(Safe.get(c, :id) || "")
+            definition = Safe.get(c, :definition)
+
+            with {_lemma, pos, tag} <- parse_sense_id(id),
+                 {n, ""} when n >= 1 <- Integer.parse(tag),
+                 false <- String.downcase(pos) in @neighbor_function_pos,
+                 false <- ClosedClass.closed_class_candidate?(c),
+                 true <- is_binary(definition) and definition != "" do
+              [{n, pos, definition}]
+            else
+              _ -> []
+            end
+          end)
+          |> Enum.sort()
+          |> Enum.uniq_by(fn {_n, _pos, d} -> d end)
+          |> Enum.take(@neighbor_senses_per_token)
+          |> Enum.map(fn {_n, _pos, d} -> d end)
+
+        {idx, phrase, glosses}
+      end)
+      |> Enum.reject(fn {_idx, _phrase, glosses} -> glosses == [] end)
+    else
+      []
+    end
+  end
+
+  # P-031b: function-word / closed-class *targets* receive no neighbour
+  # context; their comprehension is grammatical, not topical.
+  defp neighbor_context_for(ctx, tok_index, token_phrase, cand, pos) do
+    function_target? =
+      String.downcase(to_string(pos || "")) in @neighbor_function_pos or
+        ClosedClass.closed_class_candidate?(cand)
+
+    if function_target?,
+      do: [],
+      else: neighbor_context_for(ctx, tok_index, token_phrase)
+  end
+
+  defp neighbor_context_for(ctx, tok_index, token_phrase) do
+    ctx
+    |> Map.get(:neighbor_glosses, [])
+    |> Enum.reject(fn {idx, phrase, _} -> idx == tok_index or phrase == token_phrase end)
+    |> Enum.flat_map(fn {_idx, _phrase, glosses} -> glosses end)
+  end
+
+  # Wiktionary-imported sense ids are "word|pos|n", numbered from 1 in
+  # Wiktionary's own order within each POS (Db.Jsonl.Populate), which lists
+  # the most common sense first. When the sentence gives no context evidence,
+  # every same-POS sense otherwise gets an identical feature row and the
+  # softmax is exactly uniform. This decays rel_prior by sense rank.
+  #
+  # Off unless `config :brain, :lifg_sense_rank_decay, <float > 0>` is set.
+  # Closed-class/entity/self-name candidates (tag 0, synthetic) are untouched.
+  defp sense_rank_factor(id, c) do
+    decay = Application.get_env(:brain, :lifg_sense_rank_decay, 0.0)
+    source = Safe.get(c, :source) || Safe.get(c, "source")
+
+    with true <- is_number(decay) and decay > 0,
+         false <- source in [:closed_class, "closed_class", :entity_default, "entity_default"],
+         {_lemma, _pos, tag} <- parse_sense_id(to_string(id || "")),
+         {n, ""} when n >= 1 <- Integer.parse(tag) do
+      1.0 / (1.0 + decay * (n - 1))
+    else
+      _ -> 1.0
+    end
+  end
+
+  # Stage1 logits are weighted sums of [0,1] features with weights summing to
+  # ~1.0, so the largest possible logit gap is ~1.0. At temperature 1 that
+  # makes top_p nearly uniform for any slate with more than two senses, and
+  # the downstream 0.5 / 0.65 confidence thresholds become unreachable.
+  #
+  # Off (1.0) unless `config :brain, :lifg_softmax_temperature, <0 < t < 1>`.
+  defp apply_softmax_temperature(logits) do
+    case Application.get_env(:brain, :lifg_softmax_temperature, 1.0) do
+      t when is_number(t) and t > 0 and t != 1.0 -> Enum.map(logits, &(&1 / t))
+      _ -> logits
+    end
   end
 
   defp parse_sense_id(id_str) when is_binary(id_str) do

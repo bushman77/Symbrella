@@ -56,14 +56,23 @@ defmodule Core.Syntax.Signatures do
      [:subject_determiner, :subject_head, :predicate, :object_head]},
     {["pronoun", "verb", "determiner", "noun"],
      [:subject_head, :predicate, :object_determiner, :object_head]},
-    {["pronoun", "verb", "noun"],
-     [:subject_head, :predicate, :object_head]}
+    {["pronoun", "verb", "noun"], [:subject_head, :predicate, :object_head]}
   ]
   @third_person_singular_pronouns MapSet.new(~w(he she it))
 
+  # P-024: the closed BE paradigm never takes a direct object, so it can
+  # never fill a transitive predicate slot. Copular/auxiliary BE has its own
+  # constructions (progressive, copular relative, Colony chart); this guard
+  # applies only to the SVO detectors and is independent of open vocabulary.
+  @be_forms MapSet.new(~w(am is are was were be been being))
+
   @have_words ~w(have has had)
-  @have_contract ~r/^(?:i|you|we|they)'ve$/u
-  @have_or_be_contract ~r/^(?:he|she|it|that|there|who)'s$/u
+  defp regex_have_contract, do: ~r/^(?:i|you|we|they)'ve$/u
+  defp regex_have_or_be_contract, do: ~r/^(?:he|she|it|that|there|who)'s$/u
+
+  # These regular-past surfaces have been admitted by the bounded Colony
+  # declarative composer. A source word alone never supplies a POS witness.
+  @bounded_regular_past MapSet.new(~w(verified supported refuted contradicted produced))
 
   @type signature :: Core.SemanticInput.sentence_signature()
 
@@ -77,16 +86,61 @@ defmodule Core.Syntax.Signatures do
     noun_phrases = noun_phrase_constructions(nodes)
     possessive_phrases = possessive_noun_phrase_constructions(nodes, noun_phrases)
 
-    (wh_aux_questions(si, nodes) ++ wh_aux_object_questions(si, nodes) ++
-       progressive_locatives(nodes) ++ finite_present_svo(nodes) ++
-       finite_past(nodes) ++ perfect_predicates(nodes) ++
-       have_verb_infinitives(nodes) ++ verb_particle_constructions(nodes) ++ noun_phrases ++
+    polar_location = polar_location_questions(si, nodes)
+
+    existing =
+      (definition_imperatives(si, nodes) ++
+       definition_request_structures(si, nodes) ++
+       definition_span_questions(si, nodes) ++
+       finite_pp_clauses(si, nodes) ++
+       wh_aux_questions(si, nodes) ++
+       wh_aux_object_questions(si, nodes) ++
+       wh_modal_conditional_questions(si, nodes) ++
+       wh_be_activity_questions(si, nodes) ++
+       progressive_locatives(nodes) ++
+       finite_past_locatives(nodes) ++
+       finite_past_named_directionals(nodes) ++
+       progressive_lexical_gaps(nodes) ++
+       anaphoric_progressive_locatives(nodes) ++
+       finite_present_svo(nodes) ++
+       finite_past_svo(nodes) ++
+       finite_past_pronoun_svo(nodes) ++
+       counted_present_svo(nodes) ++
+       copular_relative_classifications(nodes) ++
+       bounded_past_transitives(nodes) ++
+       finite_past(nodes) ++
+       perfect_predicates(nodes) ++
+       nominalized_adjective_subject_candidates(nodes) ++
+       have_verb_infinitives(nodes) ++
+       polar_location ++
+        Enum.reject(verb_particle_constructions(nodes), fn candidate ->
+          Enum.any?(polar_location, fn polar ->
+            candidate.roles.verb == polar.roles.auxiliary and
+              candidate.roles.particle == polar.roles.relation
+          end)
+        end) ++
+       noun_phrases ++
        possessive_phrases ++
        prepositional_phrase_constructions(nodes, noun_phrases ++ possessive_phrases))
-    |> Enum.uniq_by(fn sig -> {sig.id, sig.span, sig.roles} end)
+      |> Enum.uniq_by(fn sig -> {sig.id, sig.span, sig.roles} end)
+
+    # Chat and all other input sources retain their exact original signature
+    # order and content. Chart hypotheses are Colony-only and L1-only.
+    if Map.get(si, :source) == :colony_external do
+      Core.Syntax.Chart.clause_signatures(si, nodes, possessive_phrases) ++ existing
+    else
+      existing
+    end
   end
 
   def detect(_), do: []
+
+  @doc false
+  def chart_nodes(%{} = si) do
+    base_nodes(Map.get(si, :tokens, []), build_lexicon(Map.get(si, :active_cells, [])))
+  end
+
+  def chart_nodes(_), do: []
 
   @doc """
   Attach observation-only signatures and a standard Core trace event.
@@ -123,15 +177,20 @@ defmodule Core.Syntax.Signatures do
       else
         candidate = %{
           pos: MapSet.new([pos]),
-          morphology: morphology(get(cell, :semantic_atoms)),
-          finite_present_verb?: pos == "verb" and finite_present_verb?(get(cell, :semantic_atoms))
+          morphology: morphology(get(cell, :semantic_atoms), get(cell, :definition)),
+          finite_present_verb?:
+            pos == "verb" and finite_present_verb?(get(cell, :semantic_atoms)),
+          plural_noun?: pos == "noun" and plural_noun?(get(cell, :semantic_atoms)),
+          base_present_verb?: pos == "verb" and base_present_verb?(get(cell, :semantic_atoms))
         }
 
         Map.update(acc, word, candidate, fn existing ->
           %{
             pos: MapSet.union(existing.pos, candidate.pos),
             morphology: MapSet.union(existing.morphology, candidate.morphology),
-            finite_present_verb?: existing.finite_present_verb? or candidate.finite_present_verb?
+            finite_present_verb?: existing.finite_present_verb? or candidate.finite_present_verb?,
+            plural_noun?: existing.plural_noun? or candidate.plural_noun?,
+            base_present_verb?: existing.base_present_verb? or candidate.base_present_verb?
           }
         end)
       end
@@ -140,22 +199,45 @@ defmodule Core.Syntax.Signatures do
 
   defp build_lexicon(_), do: %{}
 
-  defp morphology(atoms) when is_list(atoms) do
+  # Wiktextract can collapse "simple past and past participle" into a single
+  # form-of sense tagged only past + participle. Preserve BOTH morphological
+  # alternatives only when that combined reading is explicit in its gloss.
+  # Tags without an attesting gloss remain participle-only, not finite past.
+  defp morphology(atoms, definition) when is_list(atoms) do
     tags = MapSet.new(atoms)
     form_of? = MapSet.member?(tags, "tag:form-of")
     past? = MapSet.member?(tags, "tag:past")
     participle? = MapSet.member?(tags, "tag:participle")
 
     cond do
-      form_of? and past? and participle? -> MapSet.new([:past_participle])
+      form_of? and past? and participle? and
+          attested_both_past_forms?(definition) ->
+        MapSet.new([:simple_past, :past_participle])
+
+      form_of? and past? and participle? ->
+        MapSet.new([:past_participle])
+
       form_of? and participle? and MapSet.member?(tags, "tag:present") ->
         MapSet.new([:present_participle])
-      form_of? and past? -> MapSet.new([:simple_past])
-      true -> MapSet.new()
+
+      form_of? and past? ->
+        MapSet.new([:simple_past])
+
+      true ->
+        MapSet.new()
     end
   end
 
-  defp morphology(_), do: MapSet.new()
+  defp morphology(_, _), do: MapSet.new()
+
+  defp attested_both_past_forms?(definition) when is_binary(definition),
+    do:
+      Regex.match?(
+        ~r/\bsimple past and past participle of [\p{L}]+(?:[-'’][\p{L}]+)*\b/ui,
+        definition
+      )
+
+  defp attested_both_past_forms?(_), do: false
 
   defp finite_present_verb?(atoms) when is_list(atoms) do
     tags = MapSet.new(atoms)
@@ -167,6 +249,19 @@ defmodule Core.Syntax.Signatures do
   end
 
   defp finite_present_verb?(_), do: false
+
+  defp plural_noun?(tags) when is_list(tags),
+    do: "tag:form-of" in tags and "tag:plural" in tags
+
+  defp plural_noun?(_), do: false
+
+  # An uninflected base-form verb is compatible with a plural-present
+  # subject only when the original dictionary row attests verb POS.
+  # Inflected/past/participle forms cannot be promoted to base verbs.
+  defp base_present_verb?(tags) when is_list(tags),
+    do: not Enum.any?(tags, &(&1 in ["tag:form-of", "tag:past", "tag:participle"]))
+
+  defp base_present_verb?(_), do: false
 
   # Base tokens only; never treat MWE phrase windows as individual words.
   # Keep each original token index even when filtering punctuation.
@@ -191,8 +286,11 @@ defmodule Core.Syntax.Signatures do
           Map.get(lexicon, word, %{
             pos: MapSet.new(),
             morphology: MapSet.new(),
-            finite_present_verb?: false
+            finite_present_verb?: false,
+            plural_noun?: false,
+            base_present_verb?: false
           })
+
         [
           %{
             index: index,
@@ -200,7 +298,9 @@ defmodule Core.Syntax.Signatures do
             surface: get(token, :phrase),
             pos: entry.pos,
             morphology: entry.morphology,
-            finite_present_verb?: entry.finite_present_verb?
+            finite_present_verb?: entry.finite_present_verb?,
+            plural_noun?: entry.plural_noun?,
+            base_present_verb?: entry.base_present_verb?
           }
         ]
       end
@@ -208,6 +308,219 @@ defmodule Core.Syntax.Signatures do
   end
 
   defp base_nodes(_, _), do: []
+
+  # An entire definition command is an imperative, not a noun phrase.
+  # The intent is established before Core syntax runs, but the intent alone
+  # never creates a signature: the *original* word order and exact POS
+  # alternatives must agree. This is grammatical evidence, not an answer.
+  #
+  # The noun object is specifically a common noun: "define artist" is about
+  # the lexical noun, even if an unrelated proper-noun dictionary row exists.
+  defp definition_imperatives(si, nodes) do
+    if get(si, :intent) in [:define, :command] and length(nodes) in 2..4 do
+      parsed =
+        case nodes do
+          [predicate, object] ->
+            {predicate, nil, object}
+
+          [first, second, third] ->
+            cond do
+              first.word == "please" ->
+                {second, nil, third}
+
+              second.word in ~w(a an the) ->
+                {first, second, third}
+
+              true ->
+                nil
+            end
+
+          [polite, predicate, determiner, object] ->
+            if polite.word == "please" and determiner.word in ~w(a an the),
+              do: {predicate, determiner, object},
+              else: nil
+
+          _ ->
+            nil
+        end
+
+      case parsed do
+        {predicate, determiner, object} ->
+          indexes = Enum.map(nodes, & &1.index)
+
+          if predicate.word == "define" and
+               indexes == Enum.to_list(0..(length(nodes) - 1)) and
+               pos?(predicate, "verb") and pos?(object, "noun") and
+               (is_nil(determiner) or pos?(determiner, "determiner")) and
+               valid_surface?(nodes) do
+            roles = %{predicate: predicate.index, object_head: object.index}
+
+            roles =
+              if determiner,
+                do: Map.put(roles, :object_determiner, determiner.index),
+                else: roles
+
+            [
+              signature(
+                :definition_imperative,
+                {0, object.index},
+                roles,
+                %{predicate: [:pos_verb], object_head: [:pos_noun]},
+                [
+                  :complete_imperative_surface,
+                  :explicit_definition_command,
+                  :attested_verb_alternative,
+                  :attested_common_noun_object
+                ]
+              )
+            ]
+          else
+            []
+          end
+
+        nil ->
+          []
+      end
+    else
+      []
+    end
+  end
+
+  # Grammar for a family of lexical requests. These signatures are produced
+  # before LIFG/ATL or FrameUnifier, from complete original token sequences
+  # and independent dictionary POS alternatives.
+  # No exact dictionary *sense* is inferred by a signature.
+  defp definition_request_structures(si, nodes) do
+    if get(si, :intent) in [:define, :command, :ask, :ask_info] and
+         length(nodes) in 4..7 and valid_surface?(nodes) and
+         Enum.map(nodes, & &1.index) == Enum.to_list(0..(length(nodes) - 1)) do
+      words = Enum.map(nodes, & &1.word)
+      leading = if hd(words) == "please", do: 1, else: 0
+      core = Enum.drop(nodes, leading)
+
+      cond do
+        match?([_, _, _, _, _, _], core) and
+          Enum.take(Enum.map(core, & &1.word), 5) ==
+            ["tell", "me", "the", "meaning", "of"] and
+          pos?(Enum.at(core, 0), "verb") and
+          pos?(Enum.at(core, 1), "pronoun") and
+          pos?(Enum.at(core, 2), "determiner") and
+          pos?(Enum.at(core, 3), "noun") and
+          pos?(Enum.at(core, 4), "preposition") and
+            Enum.at(core, 5).pos != MapSet.new() ->
+          roles = %{
+            predicate: leading,
+            recipient: leading + 1,
+            determiner: leading + 2,
+            nominal_head: leading + 3,
+            preposition: leading + 4,
+            lexical_target: leading + 5
+          }
+
+          roles = if leading == 1, do: Map.put(roles, :politeness, 0), else: roles
+
+          [
+            signature(
+              :meaning_request_imperative,
+              {0, length(nodes) - 1},
+              roles,
+              %{
+                predicate: [:pos_verb],
+                recipient: [:pos_pronoun],
+                nominal_head: [:pos_noun],
+                preposition: [:pos_preposition]
+              },
+              [
+                :complete_lexical_request,
+                :attested_request_cues,
+                :attested_target_alternatives,
+                :original_contiguous_surface
+              ]
+            )
+          ]
+
+        leading == 0 and match?([_, _, _, _], core) and
+          Enum.at(core, 0).word == "what" and
+          Enum.at(core, 1).word == "does" and
+          Enum.at(core, 3).word == "mean" and
+          pos?(Enum.at(core, 3), "verb") and
+            Enum.at(core, 2).pos != MapSet.new() ->
+          [
+            signature(
+              :meaning_wh_question,
+              {0, 3},
+              %{wh: 0, auxiliary: 1, lexical_target: 2, predicate: 3},
+              %{predicate: [:pos_verb]},
+              [
+                :complete_lexical_request,
+                :attested_request_cues,
+                :attested_target_alternatives,
+                :original_contiguous_surface
+              ]
+            )
+          ]
+
+        leading == 0 and match?([_, _, _, _, _, _], core) and
+          Enum.take(Enum.map(core, & &1.word), 3) == ["what", "is", "the"] and
+          Enum.at(core, 3).word in ["meaning", "definition"] and
+          Enum.at(core, 4).word == "of" and
+          pos?(Enum.at(core, 2), "determiner") and
+          pos?(Enum.at(core, 3), "noun") and
+          pos?(Enum.at(core, 4), "preposition") and
+            Enum.at(core, 5).pos != MapSet.new() ->
+          [
+            signature(
+              :meaning_wh_question,
+              {0, 5},
+              %{
+                wh: 0,
+                auxiliary: 1,
+                determiner: 2,
+                nominal_head: 3,
+                preposition: 4,
+                lexical_target: 5
+              },
+              %{nominal_head: [:pos_noun], preposition: [:pos_preposition]},
+              [
+                :complete_lexical_request,
+                :attested_request_cues,
+                :attested_target_alternatives,
+                :original_contiguous_surface
+              ]
+            )
+          ]
+
+        true ->
+          []
+      end
+    else
+      []
+    end
+  end
+
+  # A mentioned expression occupies a span, not a fabricated single token.
+  defp definition_span_questions(si, nodes) do
+    if get(si, :intent) in [:define, :ask, :ask_info] and
+         length(nodes) in 5..8 and valid_surface?(nodes) and
+         Enum.map(nodes, & &1.index) == Enum.to_list(0..(length(nodes) - 1)) do
+      last = List.last(nodes)
+      phrase = nodes |> Enum.slice(2, length(nodes) - 3) |> Enum.map_join(" ", & &1.word)
+
+      if Enum.take(Enum.map(nodes, & &1.word), 2) == ["what", "does"] and
+           last.word == "mean" and pos?(last, "verb") and
+           Brain.LIFG.RoleCompetition.attested_expression?(si, {2, last.index - 1}, phrase) do
+        [signature(:meaning_span_question, {0, last.index},
+          %{wh: 0, auxiliary: 1, predicate: last.index},
+          %{predicate: [:pos_verb]},
+          [:complete_lexical_request, :attested_request_cues,
+           :attested_expression_span, :original_contiguous_surface])]
+      else
+        []
+      end
+    else
+      []
+    end
+  end
 
   # A bounded, compositional WH + auxiliary question frame. Adjunct adverbs
   # may appear after WH or around an optional negation before the predicate.
@@ -226,6 +539,90 @@ defmodule Core.Syntax.Signatures do
   @negation_words MapSet.new(~w(not never))
   @max_question_tokens 64
 
+  @doc "Replay a bounded complete finite clause with a prepositional complement."
+  def finite_pp_clause(%{} = si) do
+    case finite_pp_clauses(si, chart_nodes(si)) do
+      [frame] -> frame
+      _ -> nil
+    end
+  end
+
+  def finite_pp_clause(_), do: nil
+
+  # Independent original-token structure + dictionary morphology. HMM tags
+  # corroborate a possible reading; they cannot invent a POS or a finite verb.
+  # Require HMM agreement for a bare non-plural subject, where the nominal
+  # boundary is otherwise weak. Determined and plural subjects do not rely
+  # on an HMM guess (the tagger can itself mistake a finite verb for a noun).
+  defp finite_pp_clauses(si, nodes) do
+    sentence = Map.get(si, :sentence) || ""
+
+    if length(nodes) in 4..8 and is_binary(sentence) and
+         Regex.match?(~r/\A\s*\p{L}+(?:\s+\p{L}+)*[.!]?\s*\z/u, sentence) and
+         Enum.map(nodes, & &1.index) == Enum.to_list(0..(length(nodes) - 1)) and
+         valid_surface?(nodes) do
+      frames =
+        Enum.flat_map(1..3, fn index ->
+          case Enum.split(nodes, index) do
+            {subject_nodes, [predicate, prep | object_nodes]} ->
+              with {:ok, subject, subject_kind} <- pp_nominal(subject_nodes),
+                   {:ok, object, _} <- pp_nominal(object_nodes),
+                   true <- pos?(predicate, "verb") and not be_form?(predicate),
+                   true <- pos?(prep, "preposition") and
+                     not (MapSet.member?(@determiners, prep.word) and pos?(prep, "determiner")),
+                   true <- form?(predicate, :simple_past) or
+                     (predicate.finite_present_verb? and not subject.plural_noun?) or
+                     (subject.plural_noun? and predicate.base_present_verb?) do
+                tags = Core.Syntax.PosTagger.tag_si(si) |> Map.new(&{&1.token_index, &1.tag})
+                agreement? = Map.get(tags, subject.index) == "noun" and
+                  Map.get(tags, predicate.index) == "verb" and
+                  Map.get(tags, prep.index) == "preposition"
+
+                if subject_kind == :determined or subject.plural_noun? or agreement? do
+                  evidence = [:complete_finite_pp_clause, :dictionary_pos_witness,
+                    :attested_finite_morphology, :original_contiguous_surface]
+                  evidence = if agreement?, do: evidence ++ [:hmm_role_agreement], else: evidence
+
+                  [signature(:finite_pp_clause, {0, object.index},
+                    %{subject_head: subject.index, predicate: predicate.index,
+                      preposition: prep.index, object_head: object.index},
+                    %{subject_head: [:pos_noun], predicate: [:pos_verb],
+                      preposition: [:pos_preposition], object_head: [:pos_noun]}, evidence)]
+                else
+                  []
+                end
+              else
+                _ -> []
+              end
+            _ -> []
+          end
+        end)
+
+      # Do not turn multiple competing complete parses into one authoritative
+      # structure by selecting whichever happened to be enumerated first.
+      if length(frames) == 1, do: frames, else: []
+    else
+      []
+    end
+  end
+
+  defp pp_nominal([head]) do
+    if pos?(head, "noun"), do: {:ok, head, :bare}, else: :error
+  end
+
+  defp pp_nominal([det, head]) do
+    if MapSet.member?(@determiners, det.word) and pos?(det, "determiner") and
+         pos?(head, "noun"), do: {:ok, head, :determined}, else: :error
+  end
+
+  defp pp_nominal([det, modifier, head]) do
+    if MapSet.member?(@determiners, det.word) and pos?(det, "determiner") and
+         pos?(modifier, "adjective") and pos?(head, "noun"),
+      do: {:ok, head, :determined}, else: :error
+  end
+
+  defp pp_nominal(_), do: :error
+
   defp wh_aux_questions(si, nodes) do
     sentence = Map.get(si, :sentence) || ""
 
@@ -236,45 +633,69 @@ defmodule Core.Syntax.Signatures do
            {wh_modifier, [aux | after_aux]} <- take_wh_modifier(after_wh),
            true <- question_auxiliary?(aux),
            [subject | after_subject] <- after_aux,
-           true <- (pos?(subject, "pronoun") or
-                      MapSet.member?(@question_subjects, subject.word)),
+           true <-
+             pos?(subject, "pronoun") or
+               MapSet.member?(@question_subjects, subject.word),
            {predicate_modifier, negation, [verb, prep | topic]} <-
              take_predicate_prefix(after_subject),
            true <- pos?(verb, "verb"),
            true <- MapSet.member?(@topic_prepositions, prep.word),
-           true <- topic != [] and
-                     Enum.any?(Enum.take(topic, 7), fn node ->
-                       pos?(node, "noun") or pos?(node, "proper_noun") or
-                         pos?(node, "pronoun")
-                     end),
+           true <-
+             topic != [] and
+               Enum.any?(Enum.take(topic, 7), fn node ->
+                 pos?(node, "noun") or pos?(node, "proper_noun") or
+                   pos?(node, "pronoun")
+               end),
            true <- valid_surface?(Enum.take(nodes, length(nodes) - length(topic))),
            true <- valid_surface?([prep, hd(topic)]) do
         roles =
-          %{wh: wh.index, auxiliary: aux.index, subject: subject.index,
-            predicate: verb.index, preposition: prep.index}
+          %{
+            wh: wh.index,
+            auxiliary: aux.index,
+            subject: subject.index,
+            predicate: verb.index,
+            preposition: prep.index
+          }
           |> maybe_question_role(:wh_modifier, wh_modifier)
           |> maybe_question_role(:predicate_modifier, predicate_modifier)
           |> maybe_question_role(:negation, negation)
 
         required =
-          %{auxiliary: [:pos_auxiliary, :pos_modal, :pos_verb],
-            subject: [:pos_pronoun], predicate: [:pos_verb],
-            preposition: [:pos_preposition]}
+          %{
+            auxiliary: [:pos_auxiliary, :pos_modal, :pos_verb],
+            subject: [:pos_pronoun],
+            predicate: [:pos_verb],
+            preposition: [:pos_preposition]
+          }
           |> maybe_question_features(:wh_modifier, wh_modifier, [:pos_adverb])
           |> maybe_question_features(:predicate_modifier, predicate_modifier, [:pos_adverb])
           |> maybe_question_features(:negation, negation, [:pos_adverb, :pos_particle])
 
         evidence =
-          [:wh_fronted, :auxiliary_inversion, :lexical_verb_available,
-           :explicit_prepositional_topic, :question_punctuation] ++
+          [
+            :wh_fronted,
+            :auxiliary_inversion,
+            :lexical_verb_available,
+            :explicit_prepositional_topic,
+            :question_punctuation
+          ] ++
             if(wh_modifier, do: [:wh_adverb_modifier], else: []) ++
             if(predicate_modifier, do: [:predicate_adverb_modifier], else: []) ++
             if(negation, do: [:explicit_negation], else: []) ++
             if(MapSet.member?(@negative_question_auxiliaries, aux.word),
-              do: [:negative_auxiliary_contraction], else: [])
+              do: [:negative_auxiliary_contraction],
+              else: []
+            )
 
-        [signature(:wh_aux_topic_question,
-          {wh.index, List.last(nodes).index}, roles, required, evidence)]
+        [
+          signature(
+            :wh_aux_topic_question,
+            {wh.index, List.last(nodes).index},
+            roles,
+            required,
+            evidence
+          )
+        ]
       else
         _ -> []
       end
@@ -299,18 +720,103 @@ defmodule Core.Syntax.Signatures do
              MapSet.member?(@determiners, det.word) and pos?(det, "determiner") and
              pos?(subject, "noun") and pos?(predicate, "verb") and
              valid_surface?(segment) do
-          [signature(
-            :wh_aux_object_question,
-            {wh.index, predicate.index},
-            %{wh: wh.index, auxiliary: aux.index, subject_determiner: det.index,
-              subject_head: subject.index, predicate: predicate.index},
-            %{wh: [:pos_pronoun], auxiliary: [:pos_auxiliary, :pos_modal, :pos_verb],
-              subject_determiner: [:pos_determiner],
-              subject_head: [:pos_noun], predicate: [:pos_verb]},
-            [:wh_fronted, :auxiliary_inversion, :bounded_determiner_surface,
-             :attested_nominal_subject, :lexical_verb_available,
-             :question_punctuation, :contiguous_surface]
-          )]
+          [
+            signature(
+              :wh_aux_object_question,
+              {wh.index, predicate.index},
+              %{
+                wh: wh.index,
+                auxiliary: aux.index,
+                subject_determiner: det.index,
+                subject_head: subject.index,
+                predicate: predicate.index
+              },
+              %{
+                wh: [:pos_pronoun],
+                auxiliary: [:pos_auxiliary, :pos_modal, :pos_verb],
+                subject_determiner: [:pos_determiner],
+                subject_head: [:pos_noun],
+                predicate: [:pos_verb]
+              },
+              [
+                :wh_fronted,
+                :auxiliary_inversion,
+                :bounded_determiner_surface,
+                :attested_nominal_subject,
+                :lexical_verb_available,
+                :question_punctuation,
+                :contiguous_surface
+              ]
+            )
+          ]
+        else
+          []
+        end
+
+      _ ->
+        []
+    end
+  end
+
+  # COLONY-14: bounded hypothetical WH question with a copular if-clause:
+  # "What would you do if you were free?"
+  #
+  # This is strictly grammatical evidence. It neither asserts the condition
+  # nor composes an intention or a chosen action. Every role retains its
+  # observed base-token index and key predicate/state POS must be attested.
+  # The exact eight-word window prevents unrelated trailing text from
+  # inheriting the stronger signature.
+  defp wh_modal_conditional_questions(si, nodes) do
+    sentence = Map.get(si, :sentence)
+
+    case nodes do
+      [wh, modal, subject, verb, marker, if_subject, copula, complement] = window ->
+        if is_binary(sentence) and String.ends_with?(String.trim(sentence), "?") and
+             wh.index == 0 and wh.word == "what" and pos?(wh, "pronoun") and
+             modal.word == "would" and
+             (pos?(modal, "auxiliary") or pos?(modal, "modal") or pos?(modal, "verb")) and
+             MapSet.member?(@question_subjects, subject.word) and pos?(subject, "pronoun") and
+             pos?(verb, "verb") and marker.word == "if" and
+             MapSet.member?(@question_subjects, if_subject.word) and
+             pos?(if_subject, "pronoun") and
+             copula.word in ~w(was were) and
+             (pos?(copula, "auxiliary") or pos?(copula, "verb")) and
+             pos?(complement, "adjective") and valid_surface?(window) do
+          [
+            signature(
+              :wh_modal_conditional_question,
+              {wh.index, complement.index},
+              %{
+                wh: wh.index,
+                modal: modal.index,
+                subject: subject.index,
+                predicate: verb.index,
+                condition_marker: marker.index,
+                condition_subject: if_subject.index,
+                condition_copula: copula.index,
+                condition_complement: complement.index
+              },
+              %{
+                wh: [:pos_pronoun],
+                modal: [:pos_modal_or_auxiliary_or_verb],
+                subject: [:pos_pronoun],
+                predicate: [:pos_verb],
+                condition_marker: [:explicit_if_surface],
+                condition_subject: [:pos_pronoun],
+                condition_copula: [:attested_copular_form],
+                condition_complement: [:pos_adjective]
+              },
+              [
+                :wh_fronted,
+                :modal_auxiliary_inversion,
+                :attested_lexical_predicate,
+                :explicit_if_condition,
+                :attested_copular_state,
+                :question_punctuation,
+                :contiguous_surface
+              ]
+            )
+          ]
         else
           []
         end
@@ -374,6 +880,99 @@ defmodule Core.Syntax.Signatures do
     {leading_adverb || trailing_adverb, negation, remaining}
   end
 
+  # P-033 (staged): "what am/is/are <subject> <V-ing | up to>?" asks what the
+  # subject is currently doing. A leading greeting and/or the assistant's
+  # name ("hey symbrella …", "symbrella, …") is accepted as a vocative prefix
+  # for THIS frame only; existing frames are unchanged. Exact span: no
+  # material may follow the predicate. Structural hypothesis only; it does
+  # not choose senses or verify meaning.
+  @vocative_greetings MapSet.new(~w(hey hi hello yo))
+  @assistant_names MapSet.new(~w(symbrella))
+  @activity_be_forms MapSet.new(~w(am is are))
+
+  defp vocative_split(nodes) do
+    {greetings, rest} = Enum.split_while(nodes, &MapSet.member?(@vocative_greetings, &1.word))
+
+    {names, rest} =
+      case rest do
+        [%{word: w} = n | tail] -> if MapSet.member?(@assistant_names, w), do: {[n], tail}, else: {[], rest}
+        _ -> {[], rest}
+      end
+
+    {greetings ++ names, rest}
+  end
+
+  defp wh_be_activity_questions(si, nodes) do
+    sentence = Map.get(si, :sentence) || ""
+
+    with true <- is_binary(sentence) and String.ends_with?(String.trim(sentence), "?"),
+         true <- length(nodes) <= @max_question_tokens,
+         {prefix, [wh, be, subject | predicate]} <- vocative_split(nodes),
+         true <- wh.word == "what",
+         true <- MapSet.member?(@activity_be_forms, be.word),
+         true <- MapSet.member?(@question_subjects, subject.word),
+         {:ok, kind} <- activity_predicate(predicate),
+         segment = [wh, be, subject | predicate],
+         true <- consecutive?(segment),
+         true <- valid_surface?(segment) do
+      first_pred = hd(predicate)
+      last_pred = List.last(predicate)
+
+      roles =
+        %{
+          wh: wh.index,
+          auxiliary: be.index,
+          subject: subject.index,
+          predicate: first_pred.index,
+          predicate_end: last_pred.index
+        }
+        |> then(fn r -> if prefix == [], do: r, else: Map.put(r, :vocative, hd(prefix).index) end)
+
+      predicate_features =
+        case kind do
+          :progressive -> [:pos_verb]
+          :up_to -> []
+        end
+
+      evidence =
+        [:wh_fronted, :be_auxiliary, :question_subject, :activity_predicate,
+         activity_evidence(kind), :question_punctuation, :contiguous_surface] ++
+          if(prefix == [], do: [], else: [:vocative_prefix])
+
+      [
+        signature(
+          :wh_be_activity_question,
+          {wh.index, last_pred.index},
+          roles,
+          %{wh: [:pos_pronoun], subject: [:pos_pronoun], predicate: predicate_features},
+          evidence
+        )
+      ]
+    else
+      _ -> []
+    end
+  end
+
+  defp activity_predicate([%{word: "up"}, %{word: "to"}]), do: {:ok, :up_to}
+
+  defp activity_predicate([%{word: word} = node]) do
+    if String.length(word) > 4 and String.ends_with?(word, "ing") and pos?(node, "verb"),
+      do: {:ok, :progressive},
+      else: :error
+  end
+
+  defp activity_predicate(_), do: :error
+
+  defp activity_evidence(:progressive), do: :progressive_verb_form
+  defp activity_evidence(:up_to), do: :be_up_to_idiom
+
+  defp consecutive?(nodes) do
+    nodes
+    |> Enum.map(& &1.index)
+    |> Enum.chunk_every(2, 1, :discard)
+    |> Enum.all?(fn [a, b] -> b == a + 1 end)
+  end
+
   defp question_auxiliary?(%{word: word}) do
     MapSet.member?(@question_auxiliaries, word) or
       MapSet.member?(@negative_question_auxiliaries, word)
@@ -389,6 +988,126 @@ defmodule Core.Syntax.Signatures do
 
   # Deliberately weak evidence: a simple-past form is *available* here.
   # Without a finite-clause parser, this is not a confirmed past predicate.
+  # A complete, locally attested classification such as
+  # "links were lines that refute the claim" can disambiguate the complement
+  # noun. It does not assert truth, determine the precise noun sense, or treat
+  # a proper name as a common noun. This provides syntactic evidence for
+  # subsequent LIFG scoring; lexical decisions remain LIFG's responsibility.
+  defp copular_relative_classifications(nodes) do
+    nodes
+    |> Enum.chunk_every(7, 1, :discard)
+    |> Enum.flat_map(fn
+      [subject, copula, complement, marker, relverb, det, object] = segment ->
+        ordered? =
+          Enum.map(segment, & &1.index) ==
+            Enum.to_list(subject.index..(subject.index + 6))
+
+        witnessed? =
+          pos?(subject, "noun") and
+            copula.word in ~w(is are was were) and
+            (pos?(copula, "verb") or pos?(copula, "auxiliary")) and
+            pos?(complement, "noun") and
+            marker.word == "that" and
+            pos?(relverb, "verb") and
+            det.word in ~w(the a an) and
+            pos?(det, "determiner") and
+            pos?(object, "noun")
+
+        # Do not apply the lower-case common-noun context to an explicitly
+        # capitalized lexical name, even if another noun reading exists.
+        common_surface? =
+          is_binary(complement.surface) and
+            complement.surface == String.downcase(complement.surface)
+
+        if ordered? and witnessed? and common_surface? and valid_surface?(segment) do
+          [
+            signature(
+              :copular_relative_classification,
+              {subject.index, object.index},
+              %{
+                subject_head: subject.index,
+                copula: copula.index,
+                complement_head: complement.index,
+                relative_marker: marker.index,
+                relative_verb: relverb.index,
+                object_determiner: det.index,
+                object_head: object.index
+              },
+              %{
+                subject_head: [:pos_noun],
+                complement_head: [:pos_noun],
+                relative_verb: [:pos_verb],
+                object_determiner: [:pos_determiner],
+                object_head: [:pos_noun]
+              },
+              [
+                :contiguous_surface,
+                :attested_subject_noun,
+                :attested_copular_be,
+                :attested_complement_noun,
+                :explicit_relative_clause,
+                :attested_relative_verb,
+                :attested_object_noun
+              ]
+            )
+          ]
+        else
+          []
+        end
+
+      _ ->
+        []
+    end)
+  end
+
+  # An attested D-N-V-D-N frame is stronger POS context than a local
+  # "verified" noun reading, even when the imported verb sense lacks
+  # Wiktextract's tag:form-of + tag:past. This is syntactic evidence only:
+  # no generated dictionary IDs, meanings, or verified events.
+  defp bounded_past_transitives(nodes) do
+    nodes
+    |> Enum.chunk_every(5, 1, :discard)
+    |> Enum.flat_map(fn [subject_det, subject, predicate, object_det, object] = segment ->
+      contiguous? =
+        Enum.map(segment, & &1.index) ==
+          Enum.to_list(subject_det.index..(subject_det.index + 4))
+
+      attested? =
+        MapSet.member?(@determiners, subject_det.word) and
+          pos?(subject_det, "determiner") and pos?(subject, "noun") and
+          MapSet.member?(@bounded_regular_past, predicate.word) and
+          pos?(predicate, "verb") and
+          MapSet.member?(@determiners, object_det.word) and
+          pos?(object_det, "determiner") and pos?(object, "noun")
+
+      if contiguous? and attested? and valid_surface?(segment) do
+        [
+          signature(
+            :bounded_regular_past_transitive,
+            {subject_det.index, object.index},
+            %{
+              subject_determiner: subject_det.index,
+              subject_head: subject.index,
+              predicate: predicate.index,
+              object_determiner: object_det.index,
+              object_head: object.index
+            },
+            %{subject_head: [:pos_noun], predicate: [:pos_verb], object_head: [:pos_noun]},
+            [
+              :contiguous_surface,
+              :attested_nominal_subject,
+              :attested_dictionary_verb,
+              :bounded_past_surface,
+              :attested_nominal_object
+            ]
+          )
+        ]
+      else
+        []
+      end
+    end)
+  end
+
   defp finite_past(nodes) do
     nodes
     |> Enum.with_index()
@@ -435,6 +1154,37 @@ defmodule Core.Syntax.Signatures do
     end)
   end
 
+  # An adjective following a determiner may function as a nominal group
+  # before a perfect predicate ("the injured have recovered"). This does NOT
+  # assign a noun sense, identify its referent, or bind it as an event subject.
+  # The perfect auxiliary and participle are required grammatical witnesses;
+  # the candidate nominal's span contains only the two original tokens.
+  defp nominalized_adjective_subject_candidates(nodes) do
+    nodes
+    |> Enum.chunk_every(4, 1, :discard)
+    |> Enum.flat_map(fn [det, adjective, aux, verb] = segment ->
+      if pos?(det, "determiner") and pos?(adjective, "adjective") and
+           auxiliary_have?(aux) and form?(verb, :past_participle) and
+           valid_surface?(segment) do
+        [
+          signature(
+            :nominalized_adjective_subject_candidate,
+            {det.index, adjective.index},
+            %{determiner: det.index, adjective: adjective.index},
+            %{determiner: [:pos_determiner], adjective: [:pos_adjective]},
+            [
+              :determiner_adjective_surface,
+              :following_perfect_predicate,
+              :nominalization_only_hypothesized
+            ]
+          )
+        ]
+      else
+        []
+      end
+    end)
+  end
+
   # This is a syntactic frame, NOT a claim that the verb means obligation.
   # For example, "have tried to leave" fits the same broad structure.
   defp have_verb_infinitives(nodes) do
@@ -473,6 +1223,118 @@ defmodule Core.Syntax.Signatures do
   # present participle must be present in the lexical alternatives; the chosen
   # sense remains untouched, even when LIFG prefers an adjective reading.
   # Additional semantic validation is performed by ParticipantSpatial.
+  # Complete finite-past locative grammatical hypothesis, without assigning
+  # any word sense or asserting that an event occurred.
+  defp finite_past_locatives(nodes) do
+    nodes
+    |> Enum.chunk_every(6, 1, :discard)
+    |> Enum.flat_map(fn [sd, subject, predicate, prep, ld, location] = segment ->
+      contiguous? =
+        Enum.map(segment, & &1.index) ==
+          Enum.to_list(sd.index..(sd.index + 5))
+
+      if contiguous? and pos?(sd, "determiner") and pos?(subject, "noun") and
+           pos?(predicate, "verb") and form?(predicate, :simple_past) and
+           pos?(prep, "preposition") and
+           prep.word in ~w(on in under beside above below) and
+           pos?(ld, "determiner") and pos?(location, "noun") and
+           valid_surface?(segment) do
+        [
+          signature(
+            :finite_past_locative_candidate,
+            {sd.index, location.index},
+            %{
+              subject_determiner: sd.index,
+              subject_head: subject.index,
+              predicate: predicate.index,
+              preposition: prep.index,
+              location_determiner: ld.index,
+              location_head: location.index
+            },
+            %{
+              subject_head: [:pos_noun],
+              predicate: [:simple_past],
+              preposition: [:pos_preposition],
+              location_head: [:pos_noun]
+            },
+            [
+              :contiguous_surface,
+              :attested_nominal_subject,
+              :attested_simple_past_verb,
+              :attested_preposition,
+              :attested_nominal_location
+            ]
+          )
+        ]
+      else
+        []
+      end
+    end)
+  end
+
+  # A possible named subject followed by a finite-past
+  # predicate and a directional destination phrase.
+  #
+  # This is grammatical evidence only. It does not prove
+  # a specific name sense, movement, or arrival.
+  defp finite_past_named_directionals(nodes) do
+    nodes
+    |> Enum.chunk_every(5, 1, :discard)
+    |> Enum.flat_map(fn
+      [subject, predicate, prep, det, destination] = segment ->
+        contiguous? =
+          Enum.map(segment, & &1.index) ==
+            Enum.to_list(subject.index..(subject.index + 4))
+
+        supported? =
+          contiguous? and
+            pos?(subject, "proper_noun") and
+            Regex.match?(
+              ~r/\A\p{Lu}\p{L}+\z/u,
+              subject.surface
+            ) and
+            pos?(predicate, "verb") and
+            form?(predicate, :simple_past) and
+            prep.word == "to" and
+            pos?(prep, "preposition") and
+            pos?(det, "determiner") and
+            pos?(destination, "noun") and
+            valid_surface?(segment)
+
+        if supported? do
+          [
+            signature(
+              :finite_past_named_directional_candidate,
+              {subject.index, destination.index},
+              %{
+                subject_head: subject.index,
+                predicate: predicate.index,
+                preposition: prep.index,
+                destination_determiner: det.index,
+                destination_head: destination.index
+              },
+              %{
+                subject_head: [:pos_proper_noun],
+                predicate: [:simple_past],
+                preposition: [:pos_preposition],
+                destination_determiner: [:pos_determiner],
+                destination_head: [:pos_noun]
+              },
+              [
+                :contiguous_surface,
+                :attested_proper_noun_alternative,
+                :attested_simple_past_verb,
+                :attested_directional_preposition,
+                :attested_destination_phrase
+              ]
+            )
+          ]
+        else
+          []
+        end
+    end)
+  end
+
   defp progressive_locatives(nodes) do
     nodes
     |> Enum.chunk_every(7, 1, :discard)
@@ -481,22 +1343,149 @@ defmodule Core.Syntax.Signatures do
            aux.word == "is" and
            form?(predicate, :present_participle) and pos?(predicate, "verb") and
            pos?(prep, "preposition") and
+           prep.word in ~w(on in under beside above below into) and
+           pos?(loc_det, "determiner") and pos?(location, "noun") and
+           valid_surface?(segment) do
+        [
+          signature(
+            if(prep.word == "into",
+              do: :progressive_directional_candidate,
+              else: :progressive_locative_candidate
+            ),
+            {subject_det.index, location.index},
+            %{
+              subject_determiner: subject_det.index,
+              subject_head: subject.index,
+              auxiliary: aux.index,
+              predicate: predicate.index,
+              preposition: prep.index,
+              location_determiner: loc_det.index,
+              location_head: location.index
+            },
+            %{
+              subject_head: [:pos_noun],
+              predicate: [:present_participle],
+              preposition: [:pos_preposition],
+              location_head: [:pos_noun]
+            },
+            [
+              :contiguous_surface,
+              :attested_nominal_subject,
+              :attested_present_participle,
+              :attested_preposition,
+              :attested_nominal_location
+            ] ++
+              if(prep.word == "into", do: [:directional_not_arrival], else: [])
+          )
+        ]
+      else
+        []
+      end
+    end)
+  end
+
+  # A missing lexical predicate can occupy a progressive slot even when it
+  # has no dictionary POS/participle row. This is *only* a grammatical gap
+  # hypothesis: it must not become an LIFG winner or an asserted event.
+  # The surrounding determiners, nominal heads and preposition require
+  # independent lexical POS evidence; the predicate has none.
+  defp progressive_lexical_gaps(nodes) do
+    nodes
+    |> Enum.chunk_every(7, 1, :discard)
+    |> Enum.flat_map(fn [subject_det, subject, aux, predicate, prep, loc_det, location] = segment ->
+      if pos?(subject_det, "determiner") and pos?(subject, "noun") and
+           aux.word == "is" and
+           MapSet.size(predicate.pos) == 0 and
+           Regex.match?(~r/\A\p{L}{2,21}ing\z/u, predicate.word) and
+           pos?(prep, "preposition") and
            prep.word in ~w(on in under beside above below) and
            pos?(loc_det, "determiner") and pos?(location, "noun") and
            valid_surface?(segment) do
-        [signature(
-          :progressive_locative_candidate,
-          {subject_det.index, location.index},
-          %{subject_determiner: subject_det.index, subject_head: subject.index,
-            auxiliary: aux.index, predicate: predicate.index,
-            preposition: prep.index, location_determiner: loc_det.index,
-            location_head: location.index},
-          %{subject_head: [:pos_noun], predicate: [:present_participle],
-            preposition: [:pos_preposition], location_head: [:pos_noun]},
-          [:contiguous_surface, :attested_nominal_subject,
-           :attested_present_participle, :attested_preposition,
-           :attested_nominal_location]
-        )]
+        [
+          signature(
+            :progressive_lexical_gap_candidate,
+            {subject_det.index, location.index},
+            %{
+              subject_determiner: subject_det.index,
+              subject_head: subject.index,
+              auxiliary: aux.index,
+              predicate: predicate.index,
+              preposition: prep.index,
+              location_determiner: loc_det.index,
+              location_head: location.index
+            },
+            %{
+              subject_head: [:pos_noun],
+              predicate: [:unresolved_ing_surface],
+              preposition: [:pos_preposition],
+              location_head: [:pos_noun]
+            },
+            [
+              :contiguous_surface,
+              :attested_nominal_subject,
+              :unresolved_progressive_predicate,
+              :attested_preposition,
+              :attested_nominal_location
+            ]
+          )
+          |> Map.put(
+            :source_span_sha256,
+            :crypto.hash(:sha256, Enum.map_join(segment, " ", & &1.word))
+            |> Base.encode16(case: :lower)
+          )
+        ]
+      else
+        []
+      end
+    end)
+  end
+
+  # Pronoun + copular progressive + spatial complement is a grammatical
+  # hypothesis. DiscourseComposition separately requires a same-session,
+  # verified nominal antecedent before giving the pronoun a candidate referent.
+  # This signature alone makes NO claim about the speaker's referent or event.
+  defp anaphoric_progressive_locatives(nodes) do
+    nodes
+    |> Enum.chunk_every(6, 1, :discard)
+    |> Enum.flat_map(fn [subject, aux, predicate, prep, loc_det, location] = segment ->
+      if subject.word == "it" and pos?(subject, "pronoun") and
+           aux.word == "is" and
+           (pos?(aux, "verb") or pos?(aux, "auxiliary")) and
+           form?(predicate, :present_participle) and pos?(predicate, "verb") and
+           pos?(prep, "preposition") and
+           prep.word in ~w(on in under beside above below into) and
+           pos?(loc_det, "determiner") and pos?(location, "noun") and
+           valid_surface?(segment) do
+        [
+          signature(
+            :progressive_anaphoric_locative_candidate,
+            {subject.index, location.index},
+            %{
+              subject: subject.index,
+              auxiliary: aux.index,
+              predicate: predicate.index,
+              preposition: prep.index,
+              location_determiner: loc_det.index,
+              location_head: location.index
+            },
+            %{
+              subject: [:pos_pronoun],
+              auxiliary: [:pos_auxiliary],
+              predicate: [:present_participle],
+              preposition: [:pos_preposition],
+              location_determiner: [:pos_determiner],
+              location_head: [:pos_noun]
+            },
+            [
+              :contiguous_surface,
+              :attested_subject_pronoun,
+              :attested_present_participle,
+              :attested_preposition,
+              :attested_nominal_location,
+              :unresolved_anaphoric_subject
+            ]
+          )
+        ]
       else
         []
       end
@@ -512,7 +1501,9 @@ defmodule Core.Syntax.Signatures do
       nodes
       |> Enum.chunk_every(length(pattern), 1, :discard)
       |> Enum.flat_map(fn segment ->
-        roles = Enum.zip(role_names, segment) |> Map.new(fn {role, node} -> {role, node.index} end)
+        roles =
+          Enum.zip(role_names, segment) |> Map.new(fn {role, node} -> {role, node.index} end)
+
         predicate = Enum.find(segment, &(&1.index == roles.predicate))
         subject = Enum.find(segment, &(&1.index == roles.subject_head))
 
@@ -523,25 +1514,172 @@ defmodule Core.Syntax.Signatures do
         third_person_subject? =
           if MapSet.member?(subject.pos, "pronoun"),
             do: MapSet.member?(@third_person_singular_pronouns, subject.word),
-            else: true
+            else: not subject.plural_noun?
 
         if compatible? and third_person_subject? and predicate.finite_present_verb? and
+             not be_form?(predicate) and
              valid_surface?(segment) do
           [
             signature(
               :finite_present_svo_candidate,
               {hd(segment).index, List.last(segment).index},
               roles,
-              %{subject_head: [:pos_noun_or_pronoun], predicate: [:pos_verb],
-                object_head: [:pos_noun]},
-              [:contiguous_surface, :attested_nominal_subject, :attested_nominal_object,
-               :attested_finite_present_verb]
+              %{
+                subject_head: [:pos_noun_or_pronoun],
+                predicate: [:pos_verb],
+                object_head: [:pos_noun]
+              },
+              [
+                :contiguous_surface,
+                :attested_nominal_subject,
+                :attested_nominal_object,
+                :attested_finite_present_verb
+              ]
             )
           ]
         else
           []
         end
       end)
+    end)
+  end
+
+  # A complete D-N-V-D-N clause is a finite-past hypothesis only with
+  # *attested* simple-past verb morphology. This does not choose a verb
+  # sense, canonicalize its lemma, or authorize episodic persistence.
+  defp finite_past_svo(nodes) do
+    nodes
+    |> Enum.chunk_every(5, 1, :discard)
+    |> Enum.flat_map(fn [sd, subject, predicate, od, object] = segment ->
+      contiguous? =
+        Enum.map(segment, & &1.index) ==
+          Enum.to_list(sd.index..(sd.index + 4))
+
+      if contiguous? and
+           pos?(sd, "determiner") and pos?(subject, "noun") and
+           pos?(predicate, "verb") and form?(predicate, :simple_past) and
+           not be_form?(predicate) and
+           pos?(od, "determiner") and pos?(object, "noun") and
+           valid_surface?(segment) do
+        [
+          signature(
+            :finite_past_svo_candidate,
+            {sd.index, object.index},
+            %{
+              subject_determiner: sd.index,
+              subject_head: subject.index,
+              predicate: predicate.index,
+              object_determiner: od.index,
+              object_head: object.index
+            },
+            %{subject_head: [:pos_noun], predicate: [:simple_past], object_head: [:pos_noun]},
+            [
+              :contiguous_surface,
+              :attested_nominal_subject,
+              :attested_nominal_object,
+              :attested_simple_past_verb
+            ]
+          )
+        ]
+      else
+        []
+      end
+    end)
+  end
+
+  # Pronoun + finite-past verb + determiner + noun.
+  # Example: "He bought some bread."
+  # This is grammatical evidence, not a selected dictionary meaning.
+  defp finite_past_pronoun_svo(nodes) do
+    nodes
+    |> Enum.chunk_every(4, 1, :discard)
+    |> Enum.flat_map(fn [subject, predicate, det, object] = segment ->
+      contiguous? =
+        Enum.map(segment, & &1.index) ==
+          Enum.to_list(subject.index..(subject.index + 3))
+
+      if contiguous? and
+           pos?(subject, "pronoun") and
+           pos?(predicate, "verb") and
+           form?(predicate, :simple_past) and
+           not be_form?(predicate) and
+           pos?(det, "determiner") and
+           pos?(object, "noun") and
+           valid_surface?(segment) do
+        [
+          signature(
+            :finite_past_svo_candidate,
+            {subject.index, object.index},
+            %{
+              subject_head: subject.index,
+              predicate: predicate.index,
+              object_determiner: det.index,
+              object_head: object.index
+            },
+            %{
+              subject_head: [:pos_noun_or_pronoun],
+              predicate: [:simple_past],
+              object_head: [:pos_noun]
+            },
+            [
+              :contiguous_surface,
+              :attested_nominal_subject,
+              :attested_nominal_object,
+              :attested_simple_past_verb
+            ]
+          )
+        ]
+      else
+        []
+      end
+    end)
+  end
+
+  # Counted plural SVO: "Four reports support the claims".
+  # The number alone is not number agreement. Require original dictionary
+  # morphology for the plural noun AND an attested uninflected verb.
+  defp counted_present_svo(nodes) do
+    nodes
+    |> Enum.chunk_every(5, 1, :discard)
+    |> Enum.flat_map(fn [count, subject, predicate, det, object] = segment ->
+      counted_plural? =
+        case Integer.parse(count.word) do
+          {n, ""} when n in 2..999 ->
+            true
+
+          _ ->
+            count.word in ~w(two three four five six seven eight nine ten eleven twelve thirteen)
+        end
+
+      if counted_plural? and pos?(subject, "noun") and subject.plural_noun? and
+           pos?(predicate, "verb") and predicate.base_present_verb? and
+           not be_form?(predicate) and
+           MapSet.member?(@determiners, det.word) and
+           pos?(det, "determiner") and pos?(object, "noun") and
+           valid_surface?(segment) do
+        [
+          signature(
+            :counted_finite_present_svo_candidate,
+            {count.index, object.index},
+            %{
+              count: count.index,
+              subject_head: subject.index,
+              predicate: predicate.index,
+              object_determiner: det.index,
+              object_head: object.index
+            },
+            %{subject_head: [:pos_noun], predicate: [:pos_verb], object_head: [:pos_noun]},
+            [
+              :contiguous_surface,
+              :attested_counted_plural_subject,
+              :attested_base_present_verb,
+              :attested_nominal_object
+            ]
+          )
+        ]
+      else
+        []
+      end
     end)
   end
 
@@ -595,6 +1733,7 @@ defmodule Core.Syntax.Signatures do
            matching <-
              Enum.filter(noun_phrases, fn phrase ->
                {first, last} = phrase.span
+
                first == following.index and
                  last <= owner.index + @max_possessive_tokens - 1
              end),
@@ -612,8 +1751,12 @@ defmodule Core.Syntax.Signatures do
             {owner.index, last},
             Map.put(roles, :possessor, owner.index),
             Map.put(required, :possessor, [:pos_noun_or_pronoun]),
-            [:apostrophe_s, :nominal_head_available, :surface_possessive,
-             :possessor_not_lexically_verified]
+            [
+              :apostrophe_s,
+              :nominal_head_available,
+              :surface_possessive,
+              :possessor_not_lexically_verified
+            ]
           )
           |> Map.put(:surface_possessor, base)
         ]
@@ -727,6 +1870,95 @@ defmodule Core.Syntax.Signatures do
   # or discontinuous ("turn the lights off"). This is not a lexical decision:
   # the same surface may also be an ordinary verb + preposition construction.
   # POS alternatives are preserved and no sense ID is assigned here.
+  @doc "A bounded polar containment question, with exact word-level POS witnesses."
+  def polar_location_question(si) when is_map(si) do
+    case polar_location_questions(si, chart_nodes(si)) do
+      [candidate] -> candidate
+      _ -> nil
+    end
+  end
+
+  def polar_location_question(_), do: nil
+
+  defp polar_location_questions(si, nodes) do
+    sentence = Map.get(si, :sentence)
+
+    with true <- is_binary(sentence) and byte_size(sentence) <= 180,
+         true <- String.valid?(sentence),
+         true <- Regex.match?(~r/\A\s*is\s+(?:it|the\s+[\p{L}'-]+(?:\s+[\p{L}'-]+)?)\s+in\s+the\s+[\p{L}'-]+(?:\s+[\p{L}'-]+)?(?:\s+anymore)?\s*\??\s*\z/iu, sentence),
+         [%{word: "is"} = be | tail] <- nodes,
+         true <- pos?(be, "auxiliary") or pos?(be, "verb"),
+         {:ok, subject, subject_nodes, rest} <- polar_location_subject(tail),
+         [%{word: "in"} = relation, %{word: "the"} = det | container_tail] <- rest,
+         true <- pos?(relation, "preposition") and pos?(det, "determiner"),
+         {container_nodes, temporal} <- split_polar_temporal(container_tail),
+         true <- length(container_nodes) in 1..2,
+         head <- List.last(container_nodes),
+         true <- pos?(head, "noun"),
+         true <- length(container_nodes) == 1 or pos?(hd(container_nodes), "adjective"),
+         true <- is_nil(temporal) or pos?(temporal, "adverb"),
+         true <- be.index == 0 and consecutive?(nodes) and valid_surface?(nodes),
+         words <- sentence |> String.trim() |> String.trim_trailing("?") |> String.trim()
+           |> String.downcase() |> String.split(~r/\s+/u, trim: true),
+         true <- Enum.map(nodes, & &1.word) == words do
+      roles = %{auxiliary: be.index, subject: subject.index, relation: relation.index,
+        location_determiner: det.index, location_head: head.index}
+      roles = if length(container_nodes) == 2,
+        do: Map.put(roles, :location_modifier, hd(container_nodes).index), else: roles
+      roles = if temporal, do: Map.put(roles, :temporal, temporal.index), else: roles
+      roles = if length(subject_nodes) >= 2,
+        do: Map.put(roles, :subject_determiner, hd(subject_nodes).index), else: roles
+      roles = if length(subject_nodes) == 3,
+        do: Map.put(roles, :subject_modifier, Enum.at(subject_nodes, 1).index), else: roles
+
+      features = %{auxiliary: if(pos?(be, "auxiliary"), do: [:pos_auxiliary], else: [:pos_verb]),
+        subject: if(subject.word == "it", do: [:pos_pronoun], else: [:pos_noun]),
+        relation: [:pos_preposition], location_determiner: [:pos_determiner],
+        location_head: [:pos_noun]}
+      features = if length(container_nodes) == 2,
+        do: Map.put(features, :location_modifier, [:pos_adjective]), else: features
+      features = if temporal, do: Map.put(features, :temporal, [:pos_adverb]), else: features
+      features = if length(subject_nodes) >= 2,
+        do: Map.put(features, :subject_determiner, [:pos_determiner]), else: features
+      features = if length(subject_nodes) == 3,
+        do: Map.put(features, :subject_modifier, [:pos_adjective]), else: features
+
+      candidate = signature(:polar_containment_question, {0, List.last(nodes).index},
+        roles, features, [:inverted_copula, :attested_subject, :prepositional_complement,
+          :contiguous_surface] ++ if(temporal, do: [:temporal_continuation], else: []))
+
+      [Map.merge(candidate, %{subject_surface: Enum.map_join(subject_nodes, " ", & &1.word),
+        container: Enum.map_join([det | container_nodes], " ", & &1.word),
+        temporal_scope: if(temporal, do: :continuation, else: :latest_report)})]
+    else
+      _ -> []
+    end
+  end
+
+  defp polar_location_subject([%{word: "it"} = subject | rest]) do
+    if pos?(subject, "pronoun"), do: {:ok, subject, [subject], rest}, else: :error
+  end
+
+  defp polar_location_subject([%{word: "the"} = det, modifier, subject,
+         %{word: "in"} = relation | rest]) do
+    if pos?(det, "determiner") and pos?(modifier, "adjective") and pos?(subject, "noun"),
+      do: {:ok, subject, [det, modifier, subject], [relation | rest]}, else: :error
+  end
+
+  defp polar_location_subject([%{word: "the"} = det, subject | rest]) do
+    if pos?(det, "determiner") and pos?(subject, "noun"),
+      do: {:ok, subject, [det, subject], rest}, else: :error
+  end
+
+  defp polar_location_subject(_), do: :error
+
+  defp split_polar_temporal(nodes) do
+    case List.last(nodes) do
+      %{word: "anymore"} = temporal -> {Enum.drop(nodes, -1), temporal}
+      _ -> {nodes, nil}
+    end
+  end
+
   defp verb_particle_constructions(nodes) do
     adjacent =
       nodes
@@ -759,7 +1991,11 @@ defmodule Core.Syntax.Signatures do
               :verb_particle_construction,
               {verb.index, particle.index},
               %{verb: verb.index, object: object.index, particle: particle.index},
-              %{verb: [:pos_verb], object: [:pos_noun_or_pronoun], particle: particle_features(particle)},
+              %{
+                verb: [:pos_verb],
+                object: [:pos_noun_or_pronoun],
+                particle: particle_features(particle)
+              },
               [:separated_particle, :object_between]
             )
           ]
@@ -810,9 +2046,9 @@ defmodule Core.Syntax.Signatures do
   # require a plausible particle surface even for direct particle POS rows.
   defp particle_features(particle) do
     if MapSet.member?(@particle_surfaces, particle.word) do
-      (if pos?(particle, "particle"), do: [:pos_particle], else: []) ++
-        (if pos?(particle, "adverb"), do: [:pos_adverb], else: []) ++
-        (if pos?(particle, "preposition"), do: [:pos_preposition], else: [])
+      if(pos?(particle, "particle"), do: [:pos_particle], else: []) ++
+        if(pos?(particle, "adverb"), do: [:pos_adverb], else: []) ++
+        if pos?(particle, "preposition"), do: [:pos_preposition], else: []
     else
       []
     end
@@ -836,17 +2072,21 @@ defmodule Core.Syntax.Signatures do
   end
 
   defp pos?(%{pos: options}, pos), do: MapSet.member?(options, pos)
+
+  defp be_form?(%{word: word}) when is_binary(word), do: MapSet.member?(@be_forms, word)
+  defp be_form?(_), do: false
+
   defp form?(%{morphology: options}, kind), do: MapSet.member?(options, kind)
 
   defp auxiliary_have?(nil), do: false
 
   defp auxiliary_have?(%{word: word}) do
-    word in @have_words or Regex.match?(@have_contract, word) or
-      Regex.match?(@have_or_be_contract, word)
+    word in @have_words or Regex.match?(regex_have_contract(), word) or
+      Regex.match?(regex_have_or_be_contract(), word)
   end
 
   defp ambiguous_contraction?(%{word: word}),
-    do: Regex.match?(@have_or_be_contract, word)
+    do: Regex.match?(regex_have_or_be_contract(), word)
 
   defp get(%{} = map, key), do: Map.get(map, key) || Map.get(map, Atom.to_string(key))
   defp get(_, _), do: nil

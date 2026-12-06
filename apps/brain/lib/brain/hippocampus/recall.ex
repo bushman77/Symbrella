@@ -1,6 +1,6 @@
 defmodule Brain.Hippocampus.Recall do
   @moduledoc """
-  Recall pipeline: resolve `ignore_head`, scope filter, Jaccard×recency scoring,
+  Recall pipeline: resolve `ignore_head`, scope filter, relevance-first scoring,
   duplicate expansion, and top-k selection.
 
   Implementation notes:
@@ -20,13 +20,15 @@ defmodule Brain.Hippocampus.Recall do
   @spec run([String.t()] | map(), [{non_neg_integer(), episode()}], keyword()) ::
           {[scored()], map(), map()}
   def run(cues, window, opts) when (is_list(cues) or is_map(cues)) and is_list(window) do
-    # Use the same clock family as `encode/2` (monotonic).
+    # Window timestamps and persisted episode timestamps are Unix milliseconds.
     now = System.system_time(:millisecond)
     limit = Keyword.get(opts, :limit, 3)
     half_life = Keyword.get(opts, :half_life_ms, 300_000)
     min_jacc = Keyword.get(opts, :min_jaccard, 0.0)
     scope_opt = Keyword.get(opts, :scope, nil)
     ignore_opt = Keyword.get(opts, :ignore_head, :auto)
+    weight = Scoring.relevance_weight(Keyword.get(opts, :relevance_weight,
+      Keyword.get(opts, :relevance_shadow_weight, 0.85)))
 
     cues_set = cues_to_set(cues)
 
@@ -47,7 +49,7 @@ defmodule Brain.Hippocampus.Recall do
             jacc >= min_jacc,
             age = max(now - at, 0),
             rec = Scoring.recency_factor(age, half_life),
-            score = jacc * rec,
+            score = Scoring.relevance_first_score(jacc, rec, weight),
             score > 0.0 do
           %{score: score, at: at, episode: ep}
         end
@@ -76,10 +78,143 @@ defmodule Brain.Hippocampus.Recall do
       half_life_ms: half_life,
       min_jaccard: min_jacc,
       ignore_head: ignore_opt,
-      scoped?: scope_opt != nil
+      scoped?: scope_opt != nil,
+      live_algorithm: :relevance_first,
+      relevance_weight: weight,
+      recency_weight: 1.0 - weight
     }
 
+    # Compare the legacy and active scores for the current conversation.
+    # Disabling comparison does not disable the live scoring algorithm.
+    meta_map =
+      if Keyword.get(opts, :relevance_shadow, false) do
+        receipt =
+          relevance_shadow(scan_window, cues_set, now, half_life, min_jacc,
+            scope_opt, limit, opts, weight, scored)
+
+        Map.put(meta_map, :relevance_shadow, receipt)
+      else
+        meta_map
+      end
+
     {scored, meas, meta_map}
+  end
+
+  # The observer deliberately compares unique window entries before duplicate
+  # expansion. Only numeric/opaque diagnostic fields leave this function.
+  defp relevance_shadow(window, cues, now, half_life, min_jacc, scope, limit, opts, weight, scored) do
+    session = Keyword.get(opts, :relevance_shadow_session)
+    display_limit = min(limit, 10)
+
+    base = %{
+      version: 2,
+      mode: :live_relevance_first,
+      live_influence: :applied_to_memory_ranking,
+      live_algorithm: :relevance_first,
+      live_returned_count: length(scored),
+      comparison_scope: :same_session,
+      candidate_source: :active_memory_window,
+      age_basis: :window_timestamp_restored_from_db_on_boot,
+      rank_basis: :unique_entries_before_duplicate_expansion,
+      captured_at_ms: now,
+      half_life_ms: half_life,
+      min_jaccard: min_jacc,
+      relevance_weight: weight,
+      recency_weight: 1.0 - weight,
+      display_limit: display_limit
+    }
+
+    cond do
+      not (is_binary(session) and byte_size(session) in 1..256 and String.valid?(session) and
+             String.trim(session) != "") ->
+        Map.put(base, :status, :no_session)
+
+      MapSet.size(cues) == 0 ->
+        Map.put(base, :status, :no_cues)
+
+      true ->
+        candidates =
+          window
+          |> Enum.with_index(1)
+          |> Enum.flat_map(fn {{at, ep}, index} ->
+            if scope_match?(ep.meta, scope) and fetch_meta(ep.meta, :session_id) == session do
+              relevance = jaccard(cues, episode_set(ep))
+
+              if relevance > 0.0 and relevance >= min_jacc do
+                age = max(now - at, 0)
+                decay = Scoring.recency_factor(age, half_life)
+                live_index = Enum.find_index(scored, fn result ->
+                  result.at == at and result.episode == ep
+                end)
+
+                [%{
+                  live_returned_rank: if(is_nil(live_index), do: nil, else: live_index + 1),
+                  window_index: index,
+                  episode_id: diagnostic_episode_id(ep.meta),
+                  at_ms: at,
+                  age_ms: age,
+                  relevance: relevance,
+                  recency_factor: decay,
+                  legacy_score: relevance * decay,
+                  proposed_score: Scoring.relevance_first_score(relevance, decay, weight),
+                  active_score: Scoring.relevance_first_score(relevance, decay, weight)
+                }]
+              else
+                []
+              end
+            else
+              []
+            end
+          end)
+
+        legacy =
+          candidates
+          |> Enum.filter(&(&1.legacy_score > 0.0))
+          |> Enum.sort_by(&{&1.legacy_score, &1.at_ms}, :desc)
+          |> Enum.with_index(1)
+
+        proposed =
+          candidates
+          |> Enum.filter(&(&1.proposed_score > 0.0))
+          |> Enum.sort_by(&{&1.proposed_score, &1.at_ms}, :desc)
+          |> Enum.with_index(1)
+
+        legacy_ranks = Map.new(legacy, fn {c, rank} -> {c.window_index, rank} end)
+        proposed_ranks = Map.new(proposed, fn {c, rank} -> {c.window_index, rank} end)
+        legacy_top = legacy |> Enum.take(display_limit) |> Enum.map(fn {c, _} -> c.window_index end)
+        proposed_top = proposed |> Enum.take(display_limit) |> Enum.map(fn {c, _} -> c.window_index end)
+
+        rows =
+          (Enum.take(proposed, display_limit) ++ Enum.take(legacy, display_limit))
+          |> Enum.uniq_by(fn {c, _} -> c.window_index end)
+          |> Enum.map(fn {c, _} ->
+            Map.merge(c, %{
+              legacy_rank: Map.get(legacy_ranks, c.window_index),
+              proposed_rank: Map.get(proposed_ranks, c.window_index)
+            })
+          end)
+
+        Map.merge(base, %{
+          status: if(candidates == [], do: :no_candidates, else: :compared),
+          candidate_count: length(candidates),
+          legacy_top: legacy_top,
+          proposed_top: proposed_top,
+          top_changed?: legacy_top != proposed_top,
+          active_top: proposed_top,
+          candidates: rows
+        })
+    end
+  rescue
+    # A diagnostic calculation must never cause live recall to fail.
+    _ -> %{version: 2, mode: :live_relevance_first,
+      live_influence: :applied_to_memory_ranking, status: :failed}
+  end
+
+  defp diagnostic_episode_id(meta) do
+    case fetch_meta(meta, :episode_id) do
+      id when is_integer(id) and id > 0 -> id
+      _ -> nil
+    end
   end
 
   # ───────────────────── ignore_head resolution ─────────────────────

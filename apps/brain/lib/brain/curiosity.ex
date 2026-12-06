@@ -35,6 +35,7 @@ defmodule Brain.Curiosity do
     * :source  — tag for the probe source (default :curiosity)
     * :reason  — reason tag (default :curiosity, used in WM payload)
     * :seed    — optional arbitrary value to stash in the probe (not used yet)
+    * :kind    — bounded proposal kind (:missing_link, :direct, :two_hop, :acquisition)
   """
   @spec nudge(Keyword.t() | map()) :: :ok
   def nudge(opts \\ []) when is_list(opts) or is_map(opts) do
@@ -131,16 +132,25 @@ defmodule Brain.Curiosity do
   @impl GenServer
   def handle_info(:tick, %{} = state) do
     {probe, base_score, self_state} = build_probe(state, %{})
+    policy = Brain.CuriosityPolicy.assess(probe.kind, self_state)
 
-    :telemetry.execute(
-      [:curiosity, :proposal],
-      %{
-        score: base_score,
-        uncertainty: Map.get(self_state, :uncertainty, 0.0),
-        novelty: Map.get(self_state, :novelty, 0.0)
-      },
-      %{probe: probe, reason: Map.get(self_state, :reason)}
-    )
+    if policy.allowed? do
+      :telemetry.execute(
+        [:curiosity, :proposal],
+        %{
+          score: base_score,
+          uncertainty: Map.get(self_state, :uncertainty, 0.0),
+          novelty: Map.get(self_state, :novelty, 0.0)
+        },
+        %{probe: probe, reason: Map.get(self_state, :reason)}
+      )
+    else
+      :telemetry.execute(
+        [:curiosity, :deferred],
+        %{count: 1},
+        %{reason: policy.reason, kind: policy.kind}
+      )
+    end
 
     next_timer =
       state
@@ -164,12 +174,24 @@ defmodule Brain.Curiosity do
 
     self_state = curiosity_self_state(opts)
 
-    default_score = if has_opt?(opts, :self_state), do: :auto, else: 0.55
+    # Caller-provided numeric scores remain explicit overrides. Automatic
+    # probes use the current SelfModel and durable investigation preferences.
+    kind =
+      case get_opt(opts, :kind, :missing_link) do
+        value when value in [:missing_link, :direct, :two_hop, :acquisition] -> value
+        _ -> :missing_link
+      end
 
-    base =
-      case get_opt(opts, :score, default_score) do
-        v when is_number(v) -> clamp01(v)
-        _ -> curiosity_score(self_state)
+    {base, policy, scoring_mode} =
+      case get_opt(opts, :score, :auto) do
+        v when is_number(v) ->
+          {clamp01(v), Brain.CuriosityPolicy.assess(kind, self_state), :explicit}
+
+        _ ->
+          {scored, assessment} =
+            Brain.CuriosityPolicy.score(curiosity_score(self_state), kind, self_state)
+
+          {scored, assessment, :self_model}
       end
 
     raw_id = get_opt(opts, :id, "curiosity|probe|alpha_zero") |> to_string()
@@ -186,7 +208,14 @@ defmodule Brain.Curiosity do
         source: source,
         reason: reason,
         seed: seed,
-        score: base
+        kind: kind,
+        score: base,
+        policy: %{
+          mode: scoring_mode,
+          learned_bias: policy.learned_bias,
+          adjustment: policy.adjustment,
+          allowed?: policy.allowed?
+        }
       }
       |> maybe_put_trace_id(trace_id)
 
@@ -231,6 +260,11 @@ defmodule Brain.Curiosity do
       novelty: state |> map_get(:novelty, inferred_novelty(state)) |> number_or(0.3) |> clamp01(),
       exploration: mood_map |> map_get(:exploration, 0.4) |> number_or(0.4) |> clamp01(),
       dopamine: levels |> map_get(:da, 0.4) |> number_or(0.4) |> clamp01(),
+      vigilance: state |> map_get(:vigilance, map_get(mood_map, :vigilance, 0.5)) |> number_or(0.5) |> clamp01(),
+      plasticity: state |> map_get(:plasticity, map_get(mood_map, :plasticity, 0.5)) |> number_or(0.5) |> clamp01(),
+      inhibition: state |> map_get(:inhibition, map_get(mood_map, :inhibition, 0.5)) |> number_or(0.5) |> clamp01(),
+      cognitive_load: state |> map_get(:cognitive_load, 0.0) |> number_or(0.0) |> clamp01(),
+      investigative_biases: Brain.CuriosityLearning.normalize(map_get(state, :investigative_biases, nil)),
       reason: map_get(state, :reason, :self_state)
     }
   end
@@ -290,13 +324,6 @@ defmodule Brain.Curiosity do
   defp get_opt(opts, key, default) when is_list(opts), do: Keyword.get(opts, key, default)
   defp get_opt(%{} = opts, key, default), do: Map.get(opts, key, default)
   defp get_opt(_opts, _key, default), do: default
-
-  defp has_opt?(opts, key) when is_list(opts), do: Keyword.has_key?(opts, key)
-
-  defp has_opt?(%{} = opts, key),
-    do: Map.has_key?(opts, key) or Map.has_key?(opts, to_string(key))
-
-  defp has_opt?(_opts, _key), do: false
 
   defp map_get(%{} = map, key, default) when is_atom(key) do
     Map.get(map, key, Map.get(map, Atom.to_string(key), default))

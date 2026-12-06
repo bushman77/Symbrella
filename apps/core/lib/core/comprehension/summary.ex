@@ -12,6 +12,15 @@ defmodule Core.Comprehension.Summary do
 
   @summary_limit 6
   @weak_score 0.5
+  # P-028: a function word's comprehension depends on its grammatical POS,
+  # not on which of many near-identical same-POS dictionary senses won.
+  @function_pos_mass_floor 0.6
+  @function_pos ~w(interjection pronoun determiner auxiliary preposition conjunction particle)
+  @pos_family %{
+    "pron" => "pronoun", "det" => "determiner", "article" => "determiner",
+    "aux" => "auxiliary", "modal" => "auxiliary", "prep" => "preposition",
+    "conj" => "conjunction", "interj" => "interjection", "greeting" => "interjection"
+  }
   @weak_rate_threshold 0.45
   @fallback_rate_threshold 0.35
 
@@ -69,14 +78,41 @@ defmodule Core.Comprehension.Summary do
         _ -> nil
       end
 
+    provisional =
+      case Core.Semantic.ProvisionalInterpretation.verified(si) do
+        {:ok, frame} -> frame
+        _ -> nil
+      end
+
+    provisional_topics =
+      case provisional do
+        %{target: %{lemma: lemma}} when is_binary(lemma) -> [lemma]
+        _ -> []
+      end
+
     {strong, weak, stats} = split_choice_terms(choices)
     unresolved = unresolved_content_terms(tokens, choices)
+    # Unresolved sense competition is distinct from absent lexical coverage.
+    # Preserve the existing function-word POS-mass policy.
+    lexical_uncertainty = choices
+      |> Enum.flat_map(fn choice ->
+        case Brain.LIFG.CompetitionMetrics.for_choice(choice) do
+          %{exact_sense_status: :unresolved} = report ->
+            [Map.merge(Map.take(report, [:status, :candidate_count, :absolute_margin,
+              :relative_margin, :normalized_entropy, :tied_count, :selected_id,
+              :exact_sense_status, :structurally_pruned?, :selected_differs_from_ranked_top?]),
+              %{term: choice_term(choice), token_index: choice_token_index(choice),
+                factual_authority?: false})]
+          _ -> []
+        end
+      end)
 
     recognized_topics =
       []
       |> maybe_add_keyword(keyword, intent)
       |> Kernel.++(intent_anchors(intent, sentence))
       |> Kernel.++(sentence_topic_anchors(sentence_meaning))
+      |> Kernel.++(provisional_topics)
       |> clean_terms()
       |> Enum.take(@summary_limit)
 
@@ -107,8 +143,11 @@ defmodule Core.Comprehension.Summary do
       |> Enum.reject(&(&1 in understood or MapSet.member?(lexical_parts, &1)))
       |> Enum.take(@summary_limit)
 
-    stats = Map.put(stats, :unresolved_content, length(unresolved))
+    stats = stats
+      |> Map.put(:unresolved_content, length(unresolved))
+      |> Map.put(:unresolved_lexical_competitions, length(lexical_uncertainty))
     reasons = degradation_reasons(stats, choices)
+      |> maybe_reason(finite_clause_conflict?(si, choices), :unresolved_finite_clause_roles)
     degraded? = reasons != []
 
     # A plural reference is licensed by the immediately preceding same-session
@@ -128,8 +167,11 @@ defmodule Core.Comprehension.Summary do
       confidence: confidence,
       keyword: blank_to_nil(keyword),
       recognized_topics: recognized_topics,
+      provisional_topics: provisional_topics,
+      provisional_interpretation: provisional,
       active_referents: active_referents,
       selected_lexical_candidates: selected_lexical_candidates,
+      lexical_uncertainty: Enum.take(lexical_uncertainty, @summary_limit),
       understood: understood,
       lexical_meanings: lexical_meanings,
       syntactic_relations: syntactic_relations,
@@ -241,7 +283,11 @@ defmodule Core.Comprehension.Summary do
       relational_weak? =
         is_map(choice) and Map.get(choice, :relational_feedback_uncertain?, false) == true
 
-      weak? = score < @weak_score or fallback? or relational_weak?
+      synaptic_weak? = is_map(choice) and
+      Map.get(choice, :synaptic_feedback_uncertain?, false) == true
+
+    weak? =
+      sense_weak?(choice, score) or fallback? or relational_weak? or synaptic_weak?
 
       stats =
         stats
@@ -267,6 +313,28 @@ defmodule Core.Comprehension.Summary do
 
       {Enum.reverse(strong), Enum.reverse(weak), stats}
     end)
+  end
+
+  # High lexical scores cannot hide a missing independently supported
+  # subject or finite predicate. A verb MWE anchored at the predicate is
+  # allowed; a noun MWE absorbing the predicate is not.
+  defp finite_clause_conflict?(si, choices) do
+    case Map.get(si, :role_competition) do
+      %{source: :core_syntax_and_attested_dictionary_pos, roles: roles} when is_map(roles) ->
+        Enum.any?(roles, fn
+          {index, %{status: :supported, basis: :complete_finite_pp_clause,
+            role: kind, pos: pos}} when kind in [:subject_head, :predicate] ->
+            not Enum.any?(choices, fn choice ->
+              Map.get(choice, :token_index) == index and
+                case String.split(Map.get(choice, :id) || "", "|", parts: 3) do
+                  [_, ^pos, _] -> true
+                  _ -> false
+                end
+            end)
+          _ -> false
+        end)
+      _ -> false
+    end
   end
 
   defp degradation_reasons(%{total: 0}, _choices), do: [:no_lifg_choices]
@@ -343,6 +411,61 @@ defmodule Core.Comprehension.Summary do
   end
 
   defp choice_score(_), do: 0.0
+
+  # Content words keep the strict sense-level rule. A closed-class/function
+  # choice is weak only when its chosen POS does not dominate the full
+  # Stage1 posterior (`:candidate_probs`, summed over same-POS candidates).
+  # Without a usable posterior the sense-level rule applies unchanged.
+  defp sense_weak?(choice, score) do
+    case function_pos_mass(choice) do
+      mass when is_number(mass) -> mass < @function_pos_mass_floor
+      _ -> score < @weak_score or Brain.LIFG.CompetitionMetrics.unresolved?(choice)
+    end
+  end
+
+  @doc false
+  def function_pos_mass(choice) when is_map(choice) do
+    id = map_get(choice, :id) || map_get(choice, :chosen_id)
+    pos = pos_family(map_get(choice, :pos) || id_pos(id))
+    probs = map_get(choice, :candidate_probs) || map_get(choice, :scores)
+
+    with true <- pos in @function_pos,
+         %{} <- probs,
+         true <- map_size(probs) > 0 do
+      probs
+      |> Enum.reduce(0.0, fn
+        {cid, p}, acc when is_number(p) ->
+          if pos_family(id_pos(cid)) == pos, do: acc + p, else: acc
+
+        _, acc ->
+          acc
+      end)
+      |> clamp01()
+    else
+      _ -> nil
+    end
+  end
+
+  def function_pos_mass(_), do: nil
+
+  defp id_pos(id) when is_binary(id) do
+    case String.split(id, "|") do
+      [_lemma, pos | _] -> pos
+      _ -> nil
+    end
+  end
+
+  defp id_pos(_), do: nil
+
+  defp pos_family(pos) when is_binary(pos) do
+    down = String.downcase(pos)
+    Map.get(@pos_family, down, down)
+  end
+
+  defp pos_family(pos) when is_atom(pos) and not is_nil(pos),
+    do: pos |> Atom.to_string() |> pos_family()
+
+  defp pos_family(_), do: nil
 
   defp fallback_choice?(choice) when is_map(choice) do
     id = map_get(choice, :id) || map_get(choice, :chosen_id)
@@ -497,7 +620,10 @@ defmodule Core.Comprehension.Summary do
       confidence: 0.0,
       keyword: nil,
       recognized_topics: [],
+      provisional_topics: [],
+      provisional_interpretation: nil,
       selected_lexical_candidates: [],
+      lexical_uncertainty: [],
       understood: [],
       lexical_meanings: [],
       syntactic_relations: [],

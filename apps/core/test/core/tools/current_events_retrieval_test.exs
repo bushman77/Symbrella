@@ -32,6 +32,29 @@ defmodule Core.Tools.CurrentEventsRetrievalTest do
     end
   end
 
+  defmodule PollHeadlines do
+    def search(_query, _opts) do
+      {:ok, [
+        %{
+          provider: :news_rss,
+          title: "Trump's approval falls to a reported low of 31% in an opinion poll",
+          publisher: "Example Poll Wire",
+          published_at: DateTime.utc_now() |> DateTime.to_iso8601(),
+          url: "https://news.google.com/rss/articles/poll-31",
+          excerpt: "Dated poll headline; fieldwork and survey population not given."
+        },
+        %{
+          provider: :news_rss,
+          title: "How popular is Donald Trump?",
+          publisher: "Example Poll Review",
+          published_at: DateTime.utc_now() |> DateTime.to_iso8601(),
+          url: "https://news.google.com/rss/articles/popularity-review",
+          excerpt: "Analysis headline, not a fieldwork result."
+        }
+      ]}
+    end
+  end
+
   defmodule MissingNews do
     def search(_query, _opts), do: {:error, :connection_failed}
   end
@@ -79,6 +102,84 @@ defmodule Core.Tools.CurrentEventsRetrievalTest do
   test "the Iran war question routes to current-events retrieval" do
     assert {"the US Iran war", :current_events} =
       WebRetrieval.query_for(question())
+  end
+
+  test "an opinion about the named conflict attempts the news provider without temporal keywords" do
+    user = question("What do you think about the conflict between Iran and the United States?")
+
+    assert %{relation: :current_events, request_type: :current_events,
+             trigger: :conflict_opinion} = WebRetrieval.route_for(user)
+
+    result = WebRetrieval.enrich(user,
+      enabled?: true, news_provider: DatedNews, max_attempts: 2)
+
+    assert result.web_evidence.resolution == :headlines_available
+    assert result.web_evidence.routing_trigger == :conflict_opinion
+    assert result.web_evidence.support == nil
+
+    draft = "I don't have live news access in this runtime, so I can't give current updates."
+    assert {:ok, response, %{status: :repair}} =
+      ReflectionLoop.review(user.user_text, draft, result)
+
+    assert response =~ "My assessment:"
+    assert response =~ "Example Wire"
+    refute response =~ "don't have live news access"
+  end
+
+  test "public popularity trends reach dated retrieval and never become verified poll data" do
+    question =
+      question("can you tell me about Donald Trumps popularity and why it is changing")
+
+    assert %{request_type: :current_events, relation: :current_events,
+             trigger: :public_polling_question} =
+             WebRetrieval.route_for(question)
+
+    result =
+      WebRetrieval.enrich(question, enabled?: true, news_provider: DatedNews)
+
+    assert result.web_evidence.status == :retrieved
+    assert result.web_evidence.routing_trigger == :public_polling_question
+    assert result.web_evidence.relation == :current_events
+    assert result.web_evidence.support == nil
+    assert result.web_evidence.attempted_count == 1
+
+    draft = "His approval is 91% and everybody changed their minds last week."
+
+    {:ok, safe, review} =
+      ReflectionLoop.review(question.user_text, draft, result)
+
+    assert :public_polling_evidence_boundary in review.issues
+    assert review.status == :repair
+    assert safe =~ "Headlines alone cannot establish"
+    refute safe =~ "91%"
+  end
+
+  test "live polling receipt extracts a reported level but does not invent a comparable trend" do
+    request = question("can you tell me about Donald Trumps popularity and why it is changing")
+
+    result = WebRetrieval.enrich(request,
+      enabled?: true, news_provider: PollHeadlines)
+
+    assert result.web_evidence.support == nil
+    assert result.web_evidence.routing_trigger == :public_polling_question
+
+    polling = result.web_evidence.polling
+    assert polling.verified? == false
+    assert [%{metric: :approval, value_pct: 31.0,
+              fieldwork_start: nil, population: nil}] = polling.observations
+    assert polling.comparisons == []
+
+    {:ok, answer, reflection} =
+      ReflectionLoop.review(request.user_text,
+        "Approval is 96% because of a recent announcement.", result)
+
+    assert reflection.status == :repair
+    assert :public_polling_evidence_boundary in reflection.issues
+    assert answer =~ "31% approval"
+    assert answer =~ "https://news.google.com/rss/articles/poll-31"
+    assert answer =~ "Headlines alone cannot establish"
+    refute answer =~ "96%"
+    refute answer =~ "because of a recent announcement"
   end
 
   test "explicit requests for latest news use the news provider" do

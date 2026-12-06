@@ -6,6 +6,8 @@ defmodule Core.Discourse.References do
   verification. Ambiguous or absent history produces no binding.
   """
 
+  alias Core.Brain.WM.Comprehension, as: WMComprehension
+  alias Core.Discourse.Ledger
   alias Core.Response.LlmChatHistory
   alias Core.Semantic.EventFrames
 
@@ -16,13 +18,139 @@ defmodule Core.Discourse.References do
     sentence = Map.get(si, :sentence)
     session_id = Map.get(si, :session_id)
 
-    case resolve(sentence, session_id) do
-      nil -> si
-      reference -> Map.put(si, :discourse_reference, reference)
+    # Earlier WM and later discourse resolvers are independent hypotheses.
+    # Do not silently overwrite a prior binding or choose a winner if their
+    # antecedents conflict. Every candidate retains its evidence provenance.
+    candidates = [
+      Map.get(si, :discourse_reference),
+      resolve(sentence, session_id),
+      nominal_followup_reference(si),
+      Ledger.reference(si)
+    ]
+
+    case arbitrate(candidates) do
+      :none ->
+        si
+
+      {:unique, reference, audit} ->
+        si
+        |> Map.put(:discourse_reference, reference)
+        |> Map.put(:reference_resolution, audit)
+
+      {:ambiguous, audit} ->
+        si
+        |> Map.put(:discourse_reference, nil)
+        |> Map.put(:reference_resolution, audit)
     end
   end
 
   def attach(other), do: other
+
+  @doc "Compare bounded contextual antecedent hypotheses without asserting factual truth."
+  @spec arbitrate(list()) :: :none | {:unique, map(), map()} | {:ambiguous, map()}
+  def arbitrate(candidates) when is_list(candidates) do
+    refs =
+      candidates
+      |> Enum.filter(&is_map/1)
+      |> Enum.uniq_by(fn ref -> {ref[:source], reference_key(ref)} end)
+      |> Enum.take(4)
+
+    case refs do
+      [] ->
+        :none
+
+      [one] ->
+        {:unique, one, resolution_audit(:unique, refs)}
+
+      [first | _] ->
+        keys = Enum.map(refs, &reference_key/1) |> Enum.uniq()
+
+        if length(keys) == 1 do
+          {:unique, first, resolution_audit(:corroborated, refs)}
+        else
+          {:ambiguous, resolution_audit(:ambiguous, refs)}
+        end
+    end
+  end
+
+  defp resolution_audit(status, refs) do
+    %{
+      status: status,
+      candidates:
+        Enum.map(refs, fn ref ->
+          Map.take(ref, [:source, :antecedent, :antecedents, :subject, :target,
+                         :pronoun, :evidence, :verification, :referent_status])
+        end),
+      verification: :conversation_context_only,
+      factual_authority?: false
+    }
+  end
+
+  defp reference_key(%{antecedents: refs}) when is_list(refs) do
+    {:plural, Enum.map(refs, &normalized_reference/1)}
+  end
+
+  defp reference_key(%{antecedent: value}) when is_binary(value) do
+    {:singular, normalized_reference(value)}
+  end
+
+  defp reference_key(%{subject: a, target: b}) when is_binary(a) and is_binary(b) do
+    {:pair, normalized_reference(a), normalized_reference(b)}
+  end
+
+  defp reference_key(ref), do: {:unresolved, Map.get(ref, :source), Map.get(ref, :evidence)}
+
+  defp normalized_reference(value) when is_binary(value),
+    do: value |> String.trim() |> String.downcase()
+
+  defp normalized_reference(value), do: value
+
+  # The WM frame was recalled strictly within this session, before discourse
+  # binding. It carries a replay-verified nominal property, not a verified
+  # object or physical location. A narrow singular spatial continuation can
+  # mention that nominal description as a *candidate* antecedent only.
+  @doc "Recompute a provisional singular referent from a same-session WM focus."
+  @spec nominal_followup_reference(map()) :: map() | nil
+  def nominal_followup_reference(si) when is_map(si) do
+    session = Map.get(si, :session_id)
+    sentence = Map.get(si, :sentence)
+    context = Map.get(si, :wm_context)
+    focus = if is_map(context), do: Map.get(context, :nominal_focus)
+
+    with true <- is_binary(session) and session != "",
+         true <- is_binary(sentence) and byte_size(sentence) <= 160,
+         true <- is_map(context) and context[:schema] == 1 and
+                   context[:verification] == :conversation_context_only,
+         true <- is_map(focus) and focus[:kind] == :nominal_description and
+                   focus[:status] == :provisional and
+                   focus[:scope_id] == WMComprehension.frame_id(session) and
+                   focus[:source] == :revalidated_nominal_composition and
+                   focus[:verification] == :conversation_context_only and
+                   focus[:factual_authority?] == false,
+         head when is_binary(head) <- focus[:head],
+         surface when is_binary(surface) <- focus[:surface],
+         modifiers when is_list(modifiers) and length(modifiers) == 2 <-
+           focus[:modifiers],
+         true <- surface == Enum.join(modifiers ++ [head], " "),
+         true <- Regex.match?(
+           ~r/\A\s*it(?:'s|\s+(?:is|was))\s+[\p{L}][\p{L}\p{M}'-]*\s+(?:on|in|under|near|beside|above|below|at|into)\s+[\p{L}\p{N}][\p{L}\p{M}\p{N}\s'-]{0,90}[.!]?\s*\z/iu,
+           sentence
+         ) do
+      %{
+        pronoun: "it",
+        antecedent: surface,
+        antecedent_head: head,
+        antecedent_modifiers: modifiers,
+        source: :wm_nominal_focus,
+        evidence: :previous_verified_nominal_composition,
+        referent_status: :candidate_same_session,
+        verification: :conversation_context_only,
+        factual_authority?: false
+      }
+    else
+      _ -> nil
+    end
+  end
 
   @spec resolve(String.t() | nil, term()) :: map() | nil
   def resolve(sentence, session_id)
@@ -213,6 +341,7 @@ defmodule Core.Discourse.References do
         "its"
 
       Regex.match?(~r/^\s*(?:is|was|does|did|can|could|will|would)\s+it\b/iu, sentence) or
+          Regex.match?(~r/^\s*what\s+is\s+it\b/iu, sentence) or
           Regex.match?(~r/^\s*(?:no[,]?\s+it\s+is\s+not[.!]?\s+)?how\s+far\s+is\s+it\s+from\b/iu, sentence) ->
         "it"
 

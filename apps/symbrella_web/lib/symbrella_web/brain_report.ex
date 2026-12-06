@@ -9,6 +9,7 @@ defmodule SymbrellaWeb.BrainReport do
   """
 
   alias SymbrellaWeb.BrainRuntime
+  alias SymbrellaWeb.Components.Brain.SocialCognition
   alias SymbrellaWeb.Region.Registry
 
   @max_events 100
@@ -35,6 +36,9 @@ defmodule SymbrellaWeb.BrainReport do
       runtime.blackboard_history(@max_events)
       |> List.wrap()
 
+    wm_snapshot = runtime.wm_snapshot()
+    region_snapshot = runtime.region_snapshot(region)
+
     sections = [
       {"Selected region", region},
       {"Cycle clock", runtime.cycle_snapshot()},
@@ -42,10 +46,13 @@ defmodule SymbrellaWeb.BrainReport do
       {"Brain overview", runtime.brain_snapshot()},
       {"Introspection and self-model", runtime.self_model_snapshot()},
       {"Self-portrait", runtime.self_portrait_snapshot()},
-      {"Working memory", runtime.wm_snapshot()},
-      {"Selected region snapshot", runtime.region_snapshot(region)},
+      {"Working memory", wm_snapshot},
+      {"Conversational attention", conversational_attention(wm_snapshot)},
+      {"Selected region snapshot", region_snapshot},
+      {"Hippocampal relevance ranking (active vs legacy)", relevance_shadow(region, region_snapshot)},
       {"Selected region process status", runtime.region_status(region)},
       {"All region process statuses", runtime.all_region_status()},
+      {"Read-only Colony cognition (not neuron activation)", SocialCognition.latest(blackboard)},
       {"Blackboard history (up to 100 retained events, unfiltered)", blackboard}
     ]
 
@@ -64,4 +71,38 @@ defmodule SymbrellaWeb.BrainReport do
     ]
     |> Enum.join("\n")
   end
+  # The comparison is captured during attachment, not recalculated at export.
+  # Only the selected hippocampal snapshot is inspected; no extra runtime read.
+  defp relevance_shadow(:hippocampus, %{status: %{state: state}}),
+    do: relevance_shadow(:hippocampus, state)
+
+  defp relevance_shadow(:hippocampus, %{state: state}),
+    do: relevance_shadow(:hippocampus, state)
+
+  defp relevance_shadow(:hippocampus, %{last_relevance_shadow: %{} = receipt}), do: receipt
+  defp relevance_shadow(:hippocampus, _), do: %{status: :not_observed}
+  defp relevance_shadow(_, _), do: %{status: :select_hippocampus}
+
+  # Same session-bound WM comprehension data used by the live Brain panel.
+  # Not independent proof of an external fact or a global attention setting.
+  defp conversational_attention({:ok, %{wm: items}}) when is_list(items) do
+    case Enum.find(items, fn item ->
+           payload = if is_map(item), do: Map.get(item, :payload, %{}), else: %{}
+           is_map(payload) and Map.get(payload, :kind) == :comprehension_frame
+         end) do
+      %{payload: %{context: %{} = context}} ->
+        context
+        |> Map.take([:topic, :subtopic, :topic_source, :focus_transition,
+          :current_events?, :temporal_reference, :attention, :verification, :updated_at_ms])
+        |> Map.put(:wm_admission, :admitted)
+        |> Map.put(:attention_goal_state,
+          if(get_in(context, [:attention, :goal_terms]) in [nil, []],
+            do: :none, else: :active))
+
+      _ ->
+        %{status: :no_conversational_attention}
+    end
+  end
+
+  defp conversational_attention(_), do: %{status: :unavailable}
 end

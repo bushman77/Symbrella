@@ -43,6 +43,12 @@ defmodule Core.Response do
   alias Core.Response.OverrideSkills
   alias Core.Response.SelfStateFeatures
   alias Core.Response.SideEffects
+  alias Core.Response.SymbolicGeneration
+  alias Core.Response.SemanticStrategy
+  alias Core.Response.LexicalDefinition
+  alias Core.Response.AttentionFallback
+  alias Core.Response.OpenQuestionBoundary
+  alias Core.Response.NewsLookup
 
   # ────────────────────────────────────────────────────────────────────────────
   # Public API
@@ -71,8 +77,12 @@ defmodule Core.Response do
         extracted_name: extracted_name,
         remember_fact: remember_fact,
         direct_fact: direct_fact,
-        fact_query_key: fact_query_key
-      }) || Memory.acknowledge_projected(si, session_id, text_in, intent0, conf)
+        fact_query_key: fact_query_key,
+        semantic_context: Map.take(si, [:sentence, :tokens, :sentence_signatures,
+          :sentence_meaning, :provisional_interpretation, :discourse_reference])
+      }) ||
+        Memory.unresolved_lexical_reply(si, text_in, session_id, intent0, conf) ||
+        Memory.acknowledge_projected(si, session_id, text_in, intent0, conf)
 
     case memory_reply do
       {_, _, _} = reply ->
@@ -139,8 +149,18 @@ defmodule Core.Response do
           })
 
         {decision0, skill} = decide_and_pick_skill(features, guard, text_in)
+        request_structure =
+          si
+          |> Map.get(:turn_context, %{})
+          |> then(fn context ->
+            if is_map(context), do: Map.get(context, :request_structure), else: nil
+          end)
+
         decision =
-          ActionAlignment.align(decision0, Map.get(si, :selected_action), text_in, guard.guardrail?)
+          ActionAlignment.align(
+            decision0, Map.get(si, :selected_action), text_in,
+            guard.guardrail?, request_structure
+          )
         features =
           features
           |> put_chosen_skill(skill)
@@ -161,6 +181,76 @@ defmodule Core.Response do
         inline_text = OverrideSkills.deterministic_inline_text(skill)
         llm_prompt_type = OverrideSkills.llm_prompt_override(skill)
 
+        # Select the response operation from independently interpreted syntax
+        # and semantic evidence. Plans can remain unresolved; they cannot
+        # authorize content without the existing generator's revalidation.
+        no_llm? = Application.get_env(:core, :llm_inference_enabled?, true) == false
+        strategy_plan = if no_llm?, do: SemanticStrategy.select(si), else: :not_applicable
+
+        strategy_response =
+          if is_map(strategy_plan) do
+            SemanticStrategy.realize(strategy_plan, text_in, features, decision, si)
+          else
+            :not_applicable
+          end
+
+        # In the experimental no-LLM runtime, realize only supported,
+        # independently safe speech acts. Keep unsupported turns visibly
+        # unavailable instead of silently restoring model inference.
+        symbolic_response =
+          if no_llm? and strategy_response == :not_applicable do
+            SymbolicGeneration.generate(text_in, features, decision, si)
+          else
+            :not_applicable
+          end
+
+        # Explicit lexical questions are answered from this turn's LTM rows.
+        # A definition request must not collapse into a generic WM topic.
+        lexical_response =
+          if no_llm? and strategy_response == :not_applicable and
+               symbolic_response == :not_applicable do
+            LexicalDefinition.generate(text_in, features, decision, si)
+          else
+            :not_applicable
+          end
+
+        # Current-events questions first request dated sources through the
+        # existing evidence resolver, even when local LLM inference is off.
+        # Only provider-validated headline discovery may become a response.
+        news_lookup_response =
+          if no_llm? and strategy_response == :not_applicable and
+               symbolic_response == :not_applicable and
+               lexical_response == :not_applicable do
+            NewsLookup.generate(text_in, features, decision, si)
+          else
+            :not_applicable
+          end
+
+        # A recognizable open question is not necessarily a lexical
+        # misunderstanding. Preserve the request type and evidence deficit
+        # without synthesizing current facts or restoring the LLM.
+        open_question_response =
+          if no_llm? and strategy_response == :not_applicable and
+               symbolic_response == :not_applicable and
+               lexical_response == :not_applicable and
+               news_lookup_response == :not_applicable do
+            OpenQuestionBoundary.generate(text_in, features, decision, si)
+          else
+            :not_applicable
+          end
+
+        # Only genuinely unresolved turns fall through to lexical/WM repair.
+        attention_response =
+          if no_llm? and strategy_response == :not_applicable and
+               symbolic_response == :not_applicable and
+               lexical_response == :not_applicable and
+               open_question_response == :not_applicable and
+               news_lookup_response == :not_applicable do
+            AttentionFallback.generate(text_in, features, decision, si)
+          else
+            :not_applicable
+          end
+
         {text0, response_source, response_fallback_reason, response_reflection} =
           cond do
             is_binary(forced_identity) ->
@@ -169,18 +259,42 @@ defmodule Core.Response do
             is_binary(inline_text) ->
               {inline_text, :inline_skill, nil, nil}
 
-            is_atom(llm_prompt_type) ->
-              llm_or_model_unavailable(text_in, features, decision, mood, intent, llm_prompt_type)
+            match?({:ok, _, _, _}, strategy_response) ->
+              {:ok, reply, source, realization} = strategy_response
+              {reply, source, nil, realization}
+
+            match?({:ok, _, _}, symbolic_response) ->
+              {:ok, reply, realization} = symbolic_response
+              {reply, :symbolic_generation, nil, realization}
+
+            match?({:ok, _, _}, lexical_response) ->
+              {:ok, reply, realization} = lexical_response
+              {reply, :symbolic_lexical_definition, nil, realization}
+
+            match?({:ok, _, _}, news_lookup_response) ->
+              {:ok, reply, realization} = news_lookup_response
+              {reply, :symbolic_news_discovery, nil, realization}
+
+            match?({:ok, _, _}, open_question_response) ->
+              {:ok, reply, realization} = open_question_response
+              {reply, :symbolic_request_boundary, nil, realization}
+
+            match?({:ok, _, _}, attention_response) ->
+              {:ok, reply, realization} = attention_response
+              {reply, :wm_attention_fallback, nil, realization}
 
             true ->
-              llm_or_model_unavailable(text_in, features, decision, mood, intent)
+              llm_or_model_unavailable(text_in, features, decision, mood, intent, llm_prompt_type)
           end
 
         # A verified conclusion or a neutral insufficient-evidence answer
         # is already a complete response. The independent curiosity loop must
         # never append its investigation prompts to user-facing chat.
         {text, curiosity_probe} =
-          if response_source in [:symbolic_verified, :symbolic_verified_followup, :symbolic_unresolved] do
+          if response_source in [:symbolic_verified, :symbolic_verified_followup, :symbolic_unresolved,
+                                  :symbolic_generation, :symbolic_lexical_definition,
+                                  :wm_attention_fallback, :symbolic_request_boundary,
+                                  :symbolic_news_discovery] do
             {text0, nil}
           else
             SelfStateFeatures.append_curiosity_probe(text0, features, decision, guard, skill)
@@ -237,6 +351,14 @@ defmodule Core.Response do
             agency_memory: agency_memory
           })
 
+        strategy_metadata =
+          if is_map(strategy_plan) do
+            Map.put(strategy_plan, :outcome,
+              if(match?({:ok, _, _, _}, strategy_response), do: :realized, else: :deferred))
+          end
+
+        meta = Map.put(meta, :semantic_response_strategy, strategy_metadata)
+
         SideEffects.emit_plan(meta)
         SideEffects.emit_mode_selected(meta)
         SideEffects.record_agency_response(text_in, text, features, meta)
@@ -266,7 +388,9 @@ defmodule Core.Response do
       extracted_name: extracted_name,
       remember_fact: remember_fact,
       direct_fact: direct_fact,
-      fact_query_key: fact_query_key
+      fact_query_key: fact_query_key,
+      semantic_context: Map.take(si, [:sentence, :tokens, :sentence_signatures,
+        :sentence_meaning, :provisional_interpretation, :discourse_reference])
     })
   end
 
@@ -404,7 +528,7 @@ defmodule Core.Response do
 
   defp put_chosen_skill(features, _skill), do: features
 
-  defp llm_or_model_unavailable(text_in, features, decision, mood, _intent, prompt_type \\ nil) do
+  defp llm_or_model_unavailable(text_in, features, decision, mood, _intent, prompt_type) do
     case LlmSynthesis.generate(text_in, features, decision, mood, prompt_type) do
       {:ok, verified_text, %{authoritative_plan: %{status: :enforced}} = reflection} ->
         {verified_text, :symbolic_verified, nil, reflection}
@@ -430,6 +554,12 @@ defmodule Core.Response do
   defp normalize_generation_reason(%{reason: reason}) when is_atom(reason), do: reason
   defp normalize_generation_reason(%{"reason" => reason}) when is_atom(reason), do: reason
   defp normalize_generation_reason(_), do: :unknown
+
+  # On the symbolic-generation branch, an unsupported turn is a useful
+  # coverage signal, not a reason to silently re-enable model inference.
+  defp model_unavailable_text(:llm_disabled) do
+    "Symbolic response unavailable for this turn (LLM intentionally disabled)."
+  end
 
   defp model_unavailable_text(reason) do
     "Model unavailable (#{reason}). No fallback response was generated."

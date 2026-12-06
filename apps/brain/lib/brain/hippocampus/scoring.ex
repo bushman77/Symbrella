@@ -11,6 +11,22 @@ defmodule Brain.Hippocampus.Scoring do
     if au <= 0, do: 0.0, else: ai / au
   end
 
+  @doc "Normalize the experimental relevance floor to a number in 0..1."
+  def relevance_weight(value) when is_number(value) and value >= 0 and value <= 1,
+    do: value * 1.0
+
+  def relevance_weight(_), do: 0.85
+
+  @doc """
+  Relevance-first score; recency modulates, never replaces, relevance.
+  Weight 0 reproduces legacy decay; weight 1 ignores recency.
+  """
+  @spec relevance_first_score(number(), number(), number()) :: float()
+  def relevance_first_score(relevance, decay, weight) do
+    w = relevance_weight(weight)
+    relevance * (w + (1.0 - w) * decay)
+  end
+
   @doc """
   Exponential half-life decay factor.
 

@@ -23,6 +23,7 @@ defmodule Core.Response.Attach do
   alias Core.SemanticInput
   alias Core.Response.Context
   alias Core.Response.RuntimeContext
+  alias Core.Response.FinitePastResponseGate
 
   @type opts :: keyword()
 
@@ -74,11 +75,14 @@ defmodule Core.Response.Attach do
 
   @spec maybe_build_response_plan(SemanticInput.t() | map(), opts()) :: SemanticInput.t() | map()
   def maybe_build_response_plan(%{} = si, opts) do
-    case Keyword.get(opts, :response, :auto) do
-      :off -> si
-      false -> si
-      _ -> build_and_attach(si, opts)
-    end
+    {result, attempted?} =
+      case Keyword.get(opts, :response, :auto) do
+        :off -> {si, false}
+        false -> {si, false}
+        _ -> {build_and_attach(si, opts), true}
+      end
+
+    attach_decision_lineage(si, result, attempted?)
   end
 
   def maybe_build_response_plan(other, _opts), do: other
@@ -88,7 +92,11 @@ defmodule Core.Response.Attach do
       si_like = build_response_si_like(si)
       mood_like = build_response_mood_like(si, opts)
 
-      case Core.Response.plan(si_like, mood_like) do
+      # Feature is explicitly per-call and never read from user text.
+      # Run before the regular planner's eager memory and episodic lookups.
+      case FinitePastResponseGate.route(si_like, opts, fn ->
+             Core.Response.plan(si_like, mood_like)
+           end) do
         {tone, text, meta} ->
           {si2, meta} = reconcile_action_selection(si, meta, mood_like)
 
@@ -130,14 +138,35 @@ defmodule Core.Response.Attach do
       sentence: si_get(si, :sentence),
       evidence: si_get(si, :evidence),
       comprehension: si_get(si, :comprehension),
+      # Post-LIFG compositional meaning has already been attached in Core.
+      # Keep it through SI -> response planning; symbolic realization
+      # revalidates the representation against the independent input.
+      sentence_meaning: si_get(si, :sentence_meaning),
+      # The attention-repair path only calls a lexical term "understood"
+      # when this turn includes its dictionary-verified construction witness.
+      lexical_constructions: si_get(si, :lexical_constructions),
+      provisional_interpretation: si_get(si, :provisional_interpretation),
+      metalinguistic_source: si_get(si, :metalinguistic_source),
+      metalinguistic_claim: si_get(si, :metalinguistic_claim),
+      construction_candidates: si_get(si, :construction_candidates),
+      semantic_request_frame: si_get(si, :semantic_request_frame),
+      role_competition: si_get(si, :role_competition),
+      # The current, session-specific attentional frame. This is rechecked
+      # against the Brain WM admission record before any native realization.
+      wm_context: si_get(si, :wm_context),
       prefrontal: si_get(si, :prefrontal),
       control_signals: si_get(si, :control_signals),
       tokens: si_get(si, :tokens),
       active_cells: si_get(si, :active_cells),
       sense_candidates: si_get(si, :sense_candidates),
       lifg_choices: si_get(si, :lifg_choices),
+      # Canonical post-MWE LIFG lexical winners can directly ground realization.
+      semantic_choices: si_get(si, :semantic_choices),
+      speech_act_frame: si_get(si, :speech_act_frame),
       # Preserve the original grammatical proof for event revalidation.
       sentence_signatures: si_get(si, :sentence_signatures),
+      structural_competition: si_get(si, :structural_competition),
+      compositional_derivation: si_get(si, :compositional_derivation),
       acc_conflict: si_get(si, :acc_conflict),
       perception: si_get(si, :perception),
       atl_slate: si_get(si, :atl_slate),
@@ -149,6 +178,7 @@ defmodule Core.Response.Attach do
       symbolic_frame: si_get(si, :symbolic_frame),
       episodic_candidates: si_get(si, :episodic_candidates),
       source: si_get(si, :source),
+      experience_origin: si_get(si, :experience_origin),
       discourse_reference: si_get(si, :discourse_reference),
       selected_action: si_get(si, :selected_action),
       action_candidates: si_get(si, :action_candidates),
@@ -382,6 +412,72 @@ defmodule Core.Response.Attach do
       end
     end)
   end
+
+  # Observational bookkeeping only. The response plan and its existing
+  # decision/permission behavior have already completed by this point.
+  defp attach_decision_lineage(original, result, attempted?) do
+    previous = si_get(original, :decision_lineage)
+    prior = if is_map(previous), do: previous, else: %{}
+    initial_meta = si_get(original, :action_meta)
+    initial_meta = if is_map(initial_meta), do: initial_meta, else: %{}
+    shadow = Map.get(initial_meta, :prefrontal_shadow)
+    shadow = if is_map(shadow), do: shadow, else: %{}
+
+    initial = Map.get(prior, :initial_action, si_get(original, :selected_action))
+    final = si_get(result, :selected_action)
+    completed? = attempted? and is_map(si_get(result, :response_meta))
+
+    {reconciliation, reason} =
+      cond do
+        not attempted? -> {:not_planned, :response_disabled}
+        not completed? -> {:not_planned, :response_unavailable}
+        is_nil(initial) -> {:not_recorded, :initial_action_unavailable}
+        is_nil(final) -> {:not_recorded, :final_action_unavailable}
+        initial != final -> {:reconciled, :social_intent_reconciliation}
+        true -> {:unchanged, :action_preserved}
+      end
+
+    lineage =
+      prior
+      |> Map.put(:v, 1)
+      |> Map.put(:initial_action, initial)
+      |> Map.put(:final_action, final)
+      |> Map.put_new(:initial_safety_gate, Map.get(initial_meta, :safety_gate))
+      |> Map.put(:final_safety_gate, result |> si_get(:action_meta) |> safety_gate())
+      |> Map.put_new(:initial_decision_trace_id, decision_trace_id(original))
+      |> Map.put(:final_decision_trace_id, decision_trace_id(result))
+      |> Map.put_new(:shadow_action, Map.get(shadow, :shadow_selected))
+      |> Map.put_new(:shadow_status, Map.get(shadow, :status))
+      |> Map.put_new(:shadow_applied_keys, Map.get(shadow, :applied_keys, []))
+      |> Map.put_new(:initial_command_statuses, command_statuses(si_get(original, :agency_command_results)))
+      |> Map.put(:final_command_statuses, command_statuses(si_get(result, :agency_command_results)))
+      |> Map.put(:reconciliation, reconciliation)
+      |> Map.put(:reason, reason)
+      |> Map.put(:delivery_status, :not_observed)
+
+    si_put(result, :decision_lineage, lineage)
+  end
+
+  defp safety_gate(%{} = meta), do: Map.get(meta, :safety_gate)
+  defp safety_gate(_), do: nil
+
+  defp decision_trace_id(si) do
+    case si_get(si, :agency_decision) do
+      %{trace_id: id} when is_binary(id) -> id
+      _ -> nil
+    end
+  end
+
+  defp command_statuses(results) when is_list(results) do
+    results
+    |> Enum.take(12)
+    |> Enum.map(fn
+      %{status: status} when is_atom(status) -> status
+      _ -> :unknown
+    end)
+  end
+
+  defp command_statuses(_), do: []
 
   defp reconcile_action_selection(si, meta, mood_like) when is_map(si) and is_map(meta) do
     if stale_social_action_selection?(si, meta) do

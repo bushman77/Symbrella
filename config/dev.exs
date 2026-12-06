@@ -53,14 +53,32 @@ config :core, :expose_llm_drafts_in_explain?, true
 
 config :brain, Brain.CycleClock, hz: 20
 
+# Configure DroidCam using either an environment override or the private,
+# git-ignored umbrella-root priv/droidcam_url file (one URL per file).
+# No address is committed to the repository. The cortex runs without a
+# camera; the camera and bridge start only after a URL is configured.
+local_camera_url_file = Path.expand("../priv/droidcam_url", __DIR__)
+
+camera_url =
+  case System.get_env("SYMBRELLA_CAMERA_URL") do
+    nil ->
+      case File.read(local_camera_url_file) do
+        {:ok, url} -> String.trim(url)
+        {:error, _} -> ""
+      end
+
+    url ->
+      String.trim(url)
+  end
+
 config :brain, Brain.Camera,
-  enabled?: true,
+  enabled?: camera_url != "",
   ffmpeg: "ffmpeg",
-  source: {:mjpeg_url, "http://192.168.1.138:4747/video?640x480"},
+  source: {:mjpeg_url, camera_url},
   input_format: "mjpeg",
   video_size: "640x480",
   interval_ms: 10_000,
-  output_path: "/tmp/symbrella_camera/latest.jpg",
+  output_path: "priv/latest.jpg",
   timeout_ms: 11_000,
   loglevel: "warning"
 
@@ -78,3 +96,14 @@ config :brain, Brain.MoodPolicy,
 
 # Optional extra LIFG outer weights in dev (kept from your original)
 config :brain, :lifg_weights, prime: 0.05
+
+# LIFG Stage1 confidence calibration (experimental; off in test/prod).
+# Without these, same-POS Wiktionary senses tie exactly when context is
+# silent and top_p is ~1/slate_size. See Brain.LIFG.Stage1.sense_rank_factor/2
+# and apply_softmax_temperature/1. Set decay to 0.0 / temperature to 1.0 to
+# restore the old behaviour.
+# Disabled 2026-11-19 (COLLAB §16.5): with these on, 8 Brain LIFG tests fail
+# (context loses to sense rank, reanalysis alt_ids vanish, fabricated
+# confidence on genuinely ambiguous senses). Kept as opt-in knobs only.
+config :brain, :lifg_sense_rank_decay, 0.0
+config :brain, :lifg_softmax_temperature, 1.0

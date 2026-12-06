@@ -19,7 +19,9 @@ defmodule SymbrellaWeb.Components.Brain.ActivationTrendTest do
 
   test "does not invent activity when no BrainCell has reported positive activation" do
     samples = ActivationTrend.capture([], %{"a" => 0.0, "b" => :not_a_number}, 1_000)
-    assert [%{count: 0, mean: 0.0, peak: 0.0}] = samples
+    assert [%{count: 0, mean: mean, peak: peak}] = samples
+    assert mean == 0.0
+    assert peak == 0.0
 
     html = render_component(&ActivationTrend.panel/1, samples: samples)
     assert html =~ "Neuron activation"
@@ -54,6 +56,17 @@ defmodule SymbrellaWeb.Components.Brain.ActivationTrendTest do
     assert html =~ "polyline"
     assert html =~ "stroke=\"#0ea5e9\""
     assert html =~ "stroke=\"#f59e0b\""
+  end
+
+  test "a zero latest sample is not mislabeled as no reports ever received" do
+    samples =
+      []
+      |> ActivationTrend.capture(%{"test|noun|1" => 0.015}, 1_000)
+      |> ActivationTrend.capture(%{}, 1_500)
+
+    html = render_component(&ActivationTrend.panel/1, samples: samples)
+    assert html =~ "No neurons active in the latest snapshot"
+    refute html =~ "No neuron activation reports received yet"
   end
 
   test "bad snapshot is not interpreted as an empty observation" do

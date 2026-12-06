@@ -646,6 +646,13 @@ defmodule Db.Episode do
       "position",
       :location,
       "location",
+      # Bounded provenance for owner-scoped containment recollection.
+      :report_schema,
+      "report_schema",
+      :subject_surface,
+      "subject_surface",
+      :source_turn_sha256,
+      "source_turn_sha256",
       :session_id,
       "session_id",
       :provenance,
@@ -893,7 +900,17 @@ defmodule Db.Episode do
   @spec latest_user_spatial(String.t(), String.t()) :: map() | nil
   def latest_user_spatial(owner, key)
       when is_binary(owner) and is_binary(key) and byte_size(owner) > 0 and byte_size(key) > 0 do
+    user_spatial_history(owner, key, 1) |> List.first()
+  end
+
+  def latest_user_spatial(_, _), do: nil
+
+  @doc "Bounded owner-scoped spatial reports, newest first; not verified facts."
+  def user_spatial_history(owner, key, limit)
+      when is_binary(owner) and is_binary(key) and byte_size(owner) > 0 and
+           byte_size(key) > 0 and is_integer(limit) and limit > 0 do
     normalized = key |> String.downcase() |> String.trim()
+    limit = min(limit, 30)
 
     from(e in __MODULE__,
       where: fragment("? ->> 'kind' = 'user_reported_spatial'", e.meta),
@@ -901,21 +918,36 @@ defmodule Db.Episode do
       where: fragment("? ->> 'object_key' = ?", e.meta, ^normalized),
       where: fragment("? ->> 'subject' = 'user'", e.meta),
       order_by: [desc: e.inserted_at, desc: e.id],
-      limit: 1,
-      select: e.meta
+      limit: ^limit,
+      select: {e.id, e.sentence, e.meta}
     )
-    |> Repo.one()
-    |> case do
-      %{"object" => object, "position" => position, "location" => location} = meta
-      when is_binary(object) and is_binary(position) and is_binary(location) ->
-        %{object: object, position: position, location: location,
-          provenance: :user_reported, session_id: Map.get(meta, "session_id")}
+    |> Repo.all()
+    |> Enum.map(&normalize_spatial_report/1)
+  end
 
-      _ -> nil
+  def user_spatial_history(_, _, _), do: []
+
+  defp normalize_spatial_report({id, sentence,
+         %{"object" => object, "position" => position, "location" => location} = meta})
+       when is_binary(object) and is_binary(position) and is_binary(location) do
+    report = %{object: object, position: position, location: location,
+      provenance: :user_reported, session_id: Map.get(meta, "session_id")}
+
+    if Map.get(meta, "report_schema") == "bounded_containment_v1" do
+      Map.merge(report, %{
+        report_schema: :bounded_containment_v1,
+        episode_id: id,
+        original_sentence: sentence,
+        source_turn_sha256: Map.get(meta, "source_turn_sha256"),
+        subject_surface: Map.get(meta, "subject_surface")
+      })
+    else
+      report
     end
   end
 
-  def latest_user_spatial(_, _), do: nil
+  defp normalize_spatial_report(_), do: nil
+
 
   @doc """
   Exact latest event lookup, scoped by stable owner, entity, and relation.
@@ -1009,7 +1041,8 @@ defmodule Db.Episode do
         %{status: "asserted", value: ^patient,
           participants: %{"actor" => actor, "patient" => ^patient,
                           "surface_predicate" => ^surface_predicate,
-                          "tense" => "present"}} when is_binary(actor) -> true
+                          "tense" => tense}}
+        when is_binary(actor) and tense in ["present", "past"] -> true
         _ -> false
       end)
 
@@ -1046,7 +1079,8 @@ defmodule Db.Episode do
       |> Enum.filter(fn
         %{status: "asserted", relation: "verb_" <> lemma, value: patient,
           participants: %{"predicate" => stored_lemma, "patient" => stored_patient,
-                          "tense" => "present"}} ->
+                          "tense" => tense}}
+        when tense in ["present", "past"] ->
           lemma == stored_lemma and patient == stored_patient
 
         _ -> false

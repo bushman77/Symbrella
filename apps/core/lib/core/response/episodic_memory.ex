@@ -9,6 +9,7 @@ defmodule Core.Response.EpisodicMemory do
 
   alias Core.Semantic.EpisodicEvents
   alias Core.Semantic.{ActionQuestions, ParticipantQuestions}
+  alias Core.Semantic.ProvisionalInterpretation
 
   @compile {:no_warn_undefined, Brain.Hippocampus}
   @type result :: {String.t(), map()} | nil
@@ -100,10 +101,18 @@ defmodule Core.Response.EpisodicMemory do
   end
 
   @spec reply(String.t()) :: result()
-  def reply(text) when is_binary(text) do
+  def reply(text) when is_binary(text), do: reply(text, nil, %{})
+  def reply(_), do: nil
+
+  @spec reply(String.t(), term()) :: result()
+  def reply(text, session_id) when is_binary(text), do: reply(text, session_id, %{})
+  def reply(_, _), do: nil
+
+  @spec reply(String.t(), term(), map()) :: result()
+  def reply(text, _session_id, semantic_context) when is_binary(text) and is_map(semantic_context) do
     with owner when is_binary(owner) <- memory_owner(),
          true <- hippocampus_available?() do
-      participant_reply(owner, text) || action_reply(owner, text) ||
+      participant_reply(owner, text, semantic_context) || action_reply(owner, text) ||
         case EpisodicEvents.question(text) do
         {:relation, key, relation} when key != "" ->
           case Brain.Hippocampus.user_event(owner, key, relation) do
@@ -126,13 +135,17 @@ defmodule Core.Response.EpisodicMemory do
     end
   end
 
-  def reply(_), do: nil
+  def reply(_, _, _), do: nil
 
   # Current asserted typed events answer by requested participant role.
   # A failed lookup or ambiguous reverse match falls back without inventing
   # a relation from chat-history wording.
-  defp participant_reply(owner, text) do
-    case ParticipantQuestions.parse(text) do
+  defp participant_reply(owner, text, semantic_context) do
+    question =
+      ParticipantQuestions.parse(text) ||
+        provisional_spatial_question(semantic_context, text)
+
+    case question do
       {:forward, key, role, constraints} when key != "" ->
         event = Brain.Hippocampus.user_event(owner, key, "spatial_state")
         case ParticipantQuestions.answer(event, role, constraints) do
@@ -149,6 +162,21 @@ defmodule Core.Response.EpisodicMemory do
 
       _ ->
         nil
+    end
+  end
+
+  defp provisional_spatial_question(si, text) do
+    with ^text <- Map.get(si, :sentence),
+         {:ok, %{operation: :retrieve_spatial_participant,
+                 requested_relation: :spatial_location,
+                 predicate: predicate, position: position,
+                 target: %{referent_status: :contextual_candidate,
+                           antecedent: antecedent}}} <- ProvisionalInterpretation.verified(si),
+         true <- is_binary(antecedent) and antecedent != "" do
+      {:forward, EpisodicEvents.entity_key(antecedent), :location,
+       %{predicate: predicate, position: position}}
+    else
+      _ -> nil
     end
   end
 

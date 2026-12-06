@@ -26,6 +26,7 @@ defmodule Core.Token do
   @enforce_keys [:phrase, :span, :n]
   defstruct index: nil,
             phrase: "",
+            norm: nil,
             span: {0, 0},
             mw: false,
             source: nil,
@@ -44,6 +45,7 @@ defmodule Core.Token do
   @type t :: %__MODULE__{
           index: nil | non_neg_integer(),
           phrase: String.t(),
+          norm: String.t() | nil,
           span: {non_neg_integer(), non_neg_integer()},
           mw: boolean(),
           instances: list(),
@@ -109,6 +111,7 @@ defmodule Core.Token do
       "index" -> :index
       "token_index" -> :index
       "phrase" -> :phrase
+      "norm" -> :norm
       "span" -> :span
       "mw" -> :mw
       "source" -> :source
@@ -144,20 +147,37 @@ defmodule Core.Token do
 
     # ── Step 2: Normalize whitespace ──
     s =
-      s
-      |> to_string()
-      |> String.trim()
-      |> String.replace(~r/\s+/u, " ")
+      if Keyword.get(opts, :preserve_source?, false) do
+        s
+      else
+        s |> to_string() |> String.trim() |> String.replace(~r/\s+/u, " ")
+      end
 
     # ── Step 3: Scan the normalized string into primitive tokens ──
     # Returns words and punctuation with BYTE spans.
     prim = scan_primitive_tokens(s)
 
     # ── Step 4: Derive the list of word tokens (order preserved) ──
-    word_tokens =
-      prim
-      |> Enum.with_index()
-      |> Enum.filter(fn {t, _i} -> t.kind == :word end)
+    # Sentence-final punctuation separates lexical phrase windows. Stable
+    # word indices do not include punctuation, even though source spans do.
+    {word_rev, _segment} =
+      Enum.reduce(prim, {[], 0}, fn
+        %{kind: :word} = word, {acc, segment} ->
+          {[Map.put(word, :segment, segment) | acc], segment}
+
+        %{kind: :punct, subpos: :ambiguous_abbreviation_period}, state ->
+          state
+
+        %{kind: :punct}, {acc, segment} ->
+          # Unconfirmed phrase windows must be contiguous source words. Never
+          # pretend a comma, dash, linebreak or other separator is absent.
+          {acc, segment + 1}
+
+        _, state ->
+          state
+      end)
+
+    word_tokens = word_rev |> Enum.reverse() |> Enum.with_index()
 
     # ── Step 5: Build boundary word tokens and phrase candidates ──
     {word_base_tokens, phrase_candidates} =
@@ -176,6 +196,7 @@ defmodule Core.Token do
             |> Enum.map(fn p ->
               %__MODULE__{
                 phrase: p.text,
+                norm: p.text,
                 span: {p.start, p.stop},
                 n: 1,
                 mw: false,
@@ -259,19 +280,30 @@ defmodule Core.Token do
   # NOTE: start/stop are **BYTE OFFSETS** (end-exclusive) over the normalized sentence.
   defp scan_primitive_tokens(s) do
     graphemes = String.graphemes(s)
+    ahead = Enum.drop(graphemes, 1) ++ [nil]
 
     {idx, run, acc} =
-      Enum.reduce(graphemes, {0, nil, []}, fn g, {i, run, acc} ->
-        cls = char_class(g)
+      graphemes
+      |> Enum.zip(ahead)
+      |> Enum.reduce({0, nil, []}, fn {g, next}, {i, run, acc} ->
+        # Intra-word apostrophes are part of a contraction, not a boundary.
+        # A dotted initial or decimal dot can likewise be internal.
+        cls =
+          if (g in ["'", "’"] and run != nil and word_grapheme?(next)) or
+               (g == "." and dotted_word_continuation?(run, next)) do
+            :word
+          else
+            char_class(g)
+          end
         w = byte_size(g)
 
         case {cls, run} do
           {:space, nil} ->
-            {i + w, nil, acc}
+            {i + w, nil, maybe_mark_newline(acc, g, i, w)}
 
           {:space, {text, st, _en}} ->
             acc1 = [%{text: text, start: st, stop: i, kind: :word} | acc]
-            {i + w, nil, acc1}
+            {i + w, nil, maybe_mark_newline(acc1, g, i, w)}
 
           {:punct, nil} ->
             {_p, sub} = punct_pos(g)
@@ -279,7 +311,12 @@ defmodule Core.Token do
             {i + w, nil, acc1}
 
           {:punct, {text, st, _en}} ->
-            {_p, sub} = punct_pos(g)
+            {_p, original_sub} = punct_pos(g)
+            # A dotted abbreviation's final period may not end the sentence;
+            # keep the uncertainty instead of forcing a sentence boundary.
+            sub =
+              if g == "." and dotted_abbreviation?(text),
+                do: :ambiguous_abbreviation_period, else: original_sub
             acc1 = [%{text: text, start: st, stop: i, kind: :word} | acc]
             acc2 = [%{text: g, start: i, stop: i + w, kind: :punct, subpos: sub} | acc1]
             {i + w, nil, acc2}
@@ -300,6 +337,29 @@ defmodule Core.Token do
 
     Enum.reverse(acc)
   end
+
+  defp maybe_mark_newline(acc, g, offset, width) do
+    if String.contains?(g, "\n") do
+      [%{text: g, start: offset, stop: offset + width, kind: :punct, subpos: :line_break} | acc]
+    else
+      acc
+    end
+  end
+
+  defp dotted_abbreviation?(text),
+    do: String.match?(text, ~r/^(?:\p{L}\.)+\p{L}$/u)
+
+  defp word_grapheme?(g) when is_binary(g), do: char_class(g) == :word
+  defp word_grapheme?(_), do: false
+
+  defp dotted_word_continuation?({text, _, _}, next) do
+    word_grapheme?(next) and
+      (String.length(text) == 1 or
+         String.match?(text, ~r/^(?:\p{L}\.)+\p{L}$/u) or
+         (String.match?(text, ~r/^\d+$/u) and String.match?(next, ~r/^\d$/u)))
+  end
+
+  defp dotted_word_continuation?(_, _), do: false
 
   # ---------- word token / phrase candidate builder ----------
 
@@ -322,6 +382,7 @@ defmodule Core.Token do
 
           %__MODULE__{
             phrase: word.text,
+            norm: String.downcase(word.text),
             span: span,
             mw: false,
             confirmed?: false,
@@ -353,7 +414,8 @@ defmodule Core.Token do
         if max_here < 2 do
           []
         else
-          for n <- max_here..2//-1 do
+          for n <- max_here..2//-1,
+              same_sentence_window?(word_tokens, wi, n) do
             {first, _} = Enum.at(word_tokens, wi)
             {last, _} = Enum.at(word_tokens, wi + n - 1)
 
@@ -381,6 +443,12 @@ defmodule Core.Token do
         end
       end)
     end
+  end
+
+  defp same_sentence_window?(words, start, size) do
+    {first, _} = Enum.at(words, start)
+    {last, _} = Enum.at(words, start + size - 1)
+    first.segment == last.segment
   end
 
   # ---------- legacy helpers (byte spans) ----------

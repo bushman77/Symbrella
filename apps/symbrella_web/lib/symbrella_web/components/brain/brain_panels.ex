@@ -17,6 +17,8 @@ defmodule SymbrellaWeb.Components.Brain.Panels do
   alias SymbrellaWeb.Region.BaseArt
   alias SymbrellaWeb.Components.Brain.Regions
   alias SymbrellaWeb.Components.Brain.ActivationTrend
+  alias SymbrellaWeb.Components.Brain.SocialCognition
+  alias SymbrellaWeb.Components.Brain.NeuralAtlas
 
   def brain(assigns) do
     assigns =
@@ -32,6 +34,15 @@ defmodule SymbrellaWeb.Components.Brain.Panels do
       |> Map.put_new(:region_status, %{})
       |> Map.put_new(:region_tweaks, %{})
       |> Map.put_new(:svg_base, nil)
+      |> Map.put_new(:brain_view, :anatomy)
+      |> Map.put_new(:atlas_nodes, [])
+      |> Map.put_new(:atlas_layer, :conceptual)
+      |> Map.put_new(:atlas_display, :graph)
+      |> Map.put_new(:atlas_dependencies, [])
+      |> Map.put_new(:atlas_events, [])
+      |> Map.put_new(:atlas_bus_events, [])
+      |> Map.put_new(:cognitive_traces, [])
+      |> Map.put_new(:atlas_trace_id, nil)
       |> Map.put_new(:bb_filter, "")
       |> Map.put_new(:wm, %{})
       |> Map.put_new(:activation_samples, [])
@@ -58,8 +69,51 @@ defmodule SymbrellaWeb.Components.Brain.Panels do
 
       <!-- Compact live Brain.Cell activity history; no database polling -->
       <ActivationTrend.panel samples={@activation_samples} />
+      <!-- Pure social cognition stays separate from the neuron activation chart. -->
+      <SocialCognition.panel events={get_in(@region_state, [:workspace]) || []} />
 
-    <!-- Brain map + Region summary -->
+    <!-- Source-registry Neural Atlas is the default visual mode.
+         The original anatomy and region summary are retained intact. -->
+    <nav id="brain-visualization-mode" aria-label="Brain visualization" class="flex flex-wrap gap-2">
+      <button type="button" phx-click="brain-view" phx-value-view="atlas"
+        aria-pressed={@brain_view == :atlas}
+        class={[
+          "min-h-11 rounded-lg border px-4 py-2 text-sm font-semibold",
+          @brain_view == :atlas && "border-emerald-400 bg-emerald-900 text-white",
+          @brain_view != :atlas && "border-zinc-500 text-zinc-600 dark:text-zinc-300"
+        ]}>
+        Neural Atlas
+      </button>
+      <button type="button" phx-click="brain-view" phx-value-view="anatomy"
+        aria-pressed={@brain_view == :anatomy}
+        class={[
+          "min-h-11 rounded-lg border px-4 py-2 text-sm font-semibold",
+          @brain_view == :anatomy && "border-emerald-400 bg-emerald-900 text-white",
+          @brain_view != :anatomy && "border-zinc-500 text-zinc-600 dark:text-zinc-300"
+        ]}>
+        Anatomical map
+      </button>
+    </nav>
+    <%= if @brain_view == :atlas do %>
+      <NeuralAtlas.panel
+        nodes={@atlas_nodes}
+        selected={@selected}
+        layer={@atlas_layer}
+        display={@atlas_display}
+        dependencies={@atlas_dependencies}
+        events={@atlas_events}
+        bus_events={@atlas_bus_events}
+        traces={@cognitive_traces}
+        trace_id={@atlas_trace_id}
+      />
+      <.region_snapshot_panel
+        selected={@selected}
+        region={@region}
+        state={@snapshot || @region_status || (@region_state && @region_state[:snapshot]) || %{}}
+        class="mt-5"
+      />
+    <% else %>
+
       <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <div class="border rounded-xl p-4 shadow-sm">
           <.brain_map
@@ -72,36 +126,16 @@ defmodule SymbrellaWeb.Components.Brain.Panels do
           />
         </div>
 
-        <div class="relative h-full" data-brain-report-section="Selected Region Summary and Snapshot">
-          <% copy_id = "region-summary-copy-#{@selected}" %>
-
-          <%= if @region_state && map_size(@region_state) > 0 do %>
-            <button
-              type="button"
-              class="absolute right-2 top-2 z-10 inline-flex items-center gap-1 rounded-md border border-zinc-300 bg-white/80 px-2 py-1 text-xs font-medium text-zinc-700 shadow-sm hover:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
-              aria-label="Copy region state"
-              onclick={"(function(){var el=document.getElementById('#{copy_id}'); if(!el || !navigator.clipboard) return; navigator.clipboard.writeText(el.innerText || '');})();"}
-            >
-              <.icon name="hero-clipboard-document" class="w-3 h-3" />
-              <span>Copy</span>
-            </button>
-          <% end %>
-
-          <div id={copy_id}>
-            <Regions.region_summary
-              selected={@selected}
-              region={@region}
-              state={
-                @snapshot ||
-                  @region_status ||
-                  (@region_state && @region_state[:snapshot]) ||
-                  %{}
-              }
-            />
-          </div>
-        </div>
+        <.region_snapshot_panel
+          selected={@selected}
+          region={@region}
+          state={@snapshot || @region_status || (@region_state && @region_state[:snapshot]) || %{}}
+          class="h-full"
+        />
       </div>
       
+    <% end %>
+
     <!-- Blackboard + WM -->
       <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <div data-brain-report-section="Complete Blackboard Feed" data-brain-report-source="#blackboard-full-copy-target, #blackboard-copy-target">
@@ -111,20 +145,8 @@ defmodule SymbrellaWeb.Components.Brain.Panels do
           limit={50}
         />
         </div>
-        <div data-brain-report-section="Working Memory" data-brain-report-source="#wm-copy-target">
+        <div data-brain-report-section="Working Memory" data-brain-report-source="#attention-copy-target, #wm-copy-target">
           <SymbrellaWeb.BrainHTML.wm_panel wm={@wm} />
-        </div>
-      </div>
-      
-    <!-- Live state + Module Status -->
-      <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <div data-brain-report-section="Live Region State">
-        <SymbrellaWeb.BrainHTML.live_state_panel
-          state={Map.merge(@region_status || %{}, %{state: @snapshot})}
-        />
-        </div>
-        <div data-brain-report-section="Module Status">
-          <SymbrellaWeb.BrainHTML.module_status_panel status={@region_status} selected={@selected} />
         </div>
       </div>
       
@@ -133,6 +155,35 @@ defmodule SymbrellaWeb.Components.Brain.Panels do
         <div data-brain-report-section="Current Mood and Neuromodulators">
           <SymbrellaWeb.BrainHTML.mood_panel mood={@mood} />
         </div>
+      </div>
+    </div>
+    """
+  end
+
+  defp region_snapshot_panel(assigns) do
+    assigns = assign(assigns, :copy_id, "region-summary-copy-#{assigns.selected}")
+
+    ~H"""
+    <div
+      class={["relative", @class]}
+      data-brain-report-section="Selected Region Summary and Snapshot"
+      data-brain-report-source={"##{@copy_id}"}
+    >
+      <div class="mb-2 flex justify-end">
+        <button
+          id={"region-copy-button-#{@selected}"}
+          type="button"
+          class="inline-flex min-h-11 items-center gap-1 rounded-md border border-zinc-300 px-3 py-2 text-xs font-medium text-zinc-700 dark:text-zinc-200"
+          aria-label="Copy region state"
+          data-clipboard-target={"##{@copy_id}"}
+          data-clipboard-title={"#{@selected} region state"}
+        >
+          <.icon name="hero-clipboard-document" class="w-3 h-3" />
+          <span>Copy</span>
+        </button>
+      </div>
+      <div id={@copy_id}>
+        <Regions.region_summary selected={@selected} region={@region} state={@state} />
       </div>
     </div>
     """

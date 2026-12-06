@@ -11,17 +11,20 @@ defmodule Core.Response.ReflectionLoop do
   alias Core.Telemetry
   alias Core.Response.Topics
   alias Core.Response.GreetingTurn
+  alias Core.Response.EvidenceRevision
   alias Core.Response.AnswerAdequacy
+  alias Core.Response.CodeRequest
   alias Core.Response.SpeakerLocationFidelity
   alias Core.Tools.WebRetrieval.Grounding
   alias Core.Tools.WebRetrieval.PlaceLocation
+  alias Core.Tools.WebRetrieval.PollingEvidence
   alias Core.Semantic.EventFrames
 
   @event [:core, :response, :reflection]
   @v 1
   @max_text_chars 1_200
-  @hidden_context_line_regex ~r/^\s*(uncertain|temperament|assertiveness|curiosity|restraint|warmth|self-check|abstraction|depth|reasons|personality state|runtime decision|response policy|response posture|semantic control|affect state)\s*:/iu
-  @hidden_context_token_regex ~r/\b(system prompt|hidden instruction|chain of thought|personality state|runtime decision|response policy|response posture|semantic control|internal state|balanced policy|offer options to clarify your intent|lifg|pmtg|hippocampus|working memory|self-state|temperament|assertiveness|self-check|abstraction|neuromodulators?|da\s+\d|5ht\s+\d|glu\s+\d|ne\s+\d)\b/iu
+  defp regex_hidden_context_line_regex, do: ~r/^\s*(uncertain|temperament|assertiveness|curiosity|restraint|warmth|self-check|abstraction|depth|reasons|personality state|runtime decision|response policy|response posture|semantic control|affect state)\s*:/iu
+  defp regex_hidden_context_token_regex, do: ~r/\b(system prompt|hidden instruction|chain of thought|personality state|runtime decision|response policy|response posture|semantic control|internal state|balanced policy|offer options to clarify your intent|lifg|pmtg|hippocampus|working memory|self-state|temperament|assertiveness|self-check|abstraction|neuromodulators?|da\s+\d|5ht\s+\d|glu\s+\d|ne\s+\d)\b/iu
 
   @type status :: :accept | :repair | :clarify | :reject
 
@@ -90,9 +93,13 @@ defmodule Core.Response.ReflectionLoop do
   defp collect_issues(context, user_text, draft_text) do
     []
     |> maybe_issue(unsafe_draft?(draft_text), :unsafe)
+    |> maybe_issue(news_sources(context) != [] and EvidenceRevision.prompt_echo?(draft_text, []), :revision_prompt_echo)
     |> maybe_issue(unfounded_device_refusal?(context, draft_text), :unsupported_device_refusal)
     |> maybe_issue(news_access_refusal?(context, draft_text), :news_access_refusal)
+    |> maybe_issue(wm_news_followup?(context, user_text), :wm_news_followup_evidence_boundary)
+    |> maybe_issue(public_polling_question?(context, user_text), :public_polling_evidence_boundary)
     |> maybe_issue(news_lookup_misrepresented?(context, draft_text), :news_lookup_misrepresented)
+    |> maybe_issue(stale_calendar_claim?(user_text, draft_text), :stale_calendar_claim)
     |> maybe_issue(prior_lookup_followup?(context, user_text), :prior_lookup_followup)
     |> maybe_issue(news_evidence_not_cited?(context, draft_text), :news_evidence_not_cited)
     |> maybe_issue(news_assessment_missing?(context, user_text, draft_text), :news_assessment_missing)
@@ -122,6 +129,7 @@ defmodule Core.Response.ReflectionLoop do
       :robotic_self_state
     )
     |> maybe_issue(overclaims_self_awareness?(draft_text), :overclaimed_self_awareness)
+    |> maybe_issue(CodeRequest.missing?(context, draft_text), :requested_code_missing)
     |> maybe_issue(
       AnswerAdequacy.failed_answer?(
         Map.get(context, :answer_target_question, user_text), draft_text
@@ -144,6 +152,18 @@ defmodule Core.Response.ReflectionLoop do
     cond do
       :unsafe in issues ->
         {:reject, issues}
+
+      :revision_prompt_echo in issues ->
+        {:repair, issues}
+
+      :wm_news_followup_evidence_boundary in issues ->
+        {:repair, issues}
+
+      :public_polling_evidence_boundary in issues ->
+        {:repair, issues}
+
+      :stale_calendar_claim in issues ->
+        {:repair, issues}
 
       :speaker_location_fidelity in issues ->
         {:repair, issues}
@@ -175,7 +195,7 @@ defmodule Core.Response.ReflectionLoop do
         {:repair, issues}
 
       :robotic_self_state in issues or :robotic_greeting in issues or
-          :answer_not_supplied in issues ->
+          :answer_not_supplied in issues or :requested_code_missing in issues ->
         {:repair, issues}
 
       :low_confidence in issues and (:unknown_intent in issues or :too_generic in issues) ->
@@ -212,6 +232,15 @@ defmodule Core.Response.ReflectionLoop do
 
     final_text =
       cond do
+        :wm_news_followup_evidence_boundary in issues ->
+          wm_news_followup_fallback(context, user_text)
+
+        :public_polling_evidence_boundary in issues ->
+          public_polling_fallback(context, user_text)
+
+        :revision_prompt_echo in issues ->
+          news_headline_fallback(context, user_text)
+
         :speaker_location_fidelity in issues ->
           user_text
           |> SpeakerLocationFidelity.issue(draft_text, context)
@@ -225,6 +254,13 @@ defmodule Core.Response.ReflectionLoop do
 
         :prior_lookup_followup in issues ->
           prior_lookup_fallback(context)
+
+        :stale_calendar_claim in issues ->
+          if news_sources(context) != [] do
+            news_headline_fallback(context, user_text)
+          else
+            stale_calendar_fallback(context)
+          end
 
         Enum.any?(issues, &(&1 in [:news_access_refusal, :news_evidence_not_cited, :news_assessment_missing])) ->
           news_headline_fallback(context, user_text)
@@ -281,6 +317,11 @@ defmodule Core.Response.ReflectionLoop do
         :answer_not_supplied in issues ->
           "I couldn't establish a reliable answer to that question from the available information."
 
+        :requested_code_missing in issues ->
+          # Model revision/fallback is handled in LlmSynthesis. Keep the
+          # original text as evidence of the failed draft, not proof of success.
+          final_text
+
         :leaked_hidden_context in issues and (final_text == "" or final_text == draft_text) ->
           hidden_context_fallback(user_text)
 
@@ -296,8 +337,20 @@ defmodule Core.Response.ReflectionLoop do
 
     instruction =
       cond do
+        :revision_prompt_echo in issues ->
+          "Discard echoed news-revision controls and publish the source-grounded fallback instead."
+
+        :wm_news_followup_evidence_boundary in issues ->
+          "For same-session ongoing-news follow-ups, publish only the provider's dated and attributed headlines; if none were retrieved, state the verification limit. The model draft is not evidence."
+
+        :public_polling_evidence_boundary in issues ->
+          "Public approval and popularity trends require comparable dated polls. Attributed headlines may be reported, but cannot establish a numeric trend or the causes of change. Do not invent polling measurements or imply private data access."
+
         :speaker_location_fidelity in issues ->
           "The assistant attributed an unverified physical location to a conversation participant, or repeated a recently disputed self-location assertion. Current physical location requires its own verified evidence; public geographic facts and chat claims cannot establish it."
+        :requested_code_missing in issues ->
+          "The draft did not supply the requested named code artifact. " <>
+            "Retry with an actual source example; do not invent execution results."
         :answer_not_supplied in issues ->
           "The draft only echoed the factual question or gave an empty non-answer. Retry from the actual question and its existing evidence; never invent a numeric result."
         :robotic_greeting in issues ->
@@ -388,6 +441,39 @@ defmodule Core.Response.ReflectionLoop do
 
     "I found reference sources, but couldn't establish a complete answer from them:\n" <>
       excerpts <> "\nThese links are references, not independently verified conclusions."
+  end
+
+  # Detect a false present-date assertion for a user's explicitly dated
+  # question. A historical mention of 2022 is not a present-date claim.
+  defp stale_calendar_claim?(user_text, draft_text)
+       when is_binary(user_text) and is_binary(draft_text) do
+    requested_year =
+      case Regex.run(~r/\b((?:19|20)\d{2})\b/u, user_text, capture: :all_but_first) do
+        [year] -> String.to_integer(year)
+        _ -> nil
+      end
+
+    model_year =
+      case Regex.run(
+             ~r/\bas\s+of\s+(?:now|today)\s*\(?\s*(?:(?:early|mid|late)\s+)?((?:19|20)\d{2})\b/iu,
+             draft_text, capture: :all_but_first) do
+        [year] -> String.to_integer(year)
+        _ -> nil
+      end
+
+    is_integer(requested_year) and requested_year <= Date.utc_today().year and
+      is_integer(model_year) and model_year != Date.utc_today().year
+  end
+
+  defp stale_calendar_claim?(_, _), do: false
+
+  defp stale_calendar_fallback(context) do
+    focus = Map.get(context, :wm_context, %{})
+    topic = if is_map(focus), do: Map.get(focus, :topic), else: nil
+    subject = if is_binary(topic) and topic != "", do: topic, else: "that subject"
+
+    "The current year is #{Date.utc_today().year}, not the year I claimed. " <>
+      "I can't verify recent developments concerning #{subject} without matching dated sources."
   end
 
   # The small model may repeat a stale "I have no live news access" message
@@ -556,6 +642,91 @@ defmodule Core.Response.ReflectionLoop do
     end
   end
 
+  defp public_polling_question?(context, user_text) do
+    question =
+      if is_binary(user_text) and String.trim(user_text) != "",
+        do: user_text,
+        else: Map.get(context, :user_text, "")
+
+    is_binary(Core.Tools.WebRetrieval.RequestRouter.public_polling_query(question))
+  end
+
+  defp public_polling_fallback(context, user_text) do
+    limits =
+      "Headlines alone cannot establish a comparable approval-rating trend " <>
+        "or which events caused a change. That requires dated polls with " <>
+        "the measured population, fieldwork dates and methodology."
+
+    polling = get_in(context, [:web_evidence, :polling])
+
+    cond do
+      match?(%{kind: :public_polling}, polling) ->
+        PollingEvidence.answer(polling)
+
+      news_sources(context) != [] ->
+        news_headline_fallback(context, user_text) <> "\n" <> limits
+
+      is_map(Map.get(context, :web_evidence)) ->
+        empty_news_lookup_fallback(context) <> " " <> limits
+
+      true ->
+        "I don't have verified dated polling results for that person in this " <>
+          "turn, so I can't establish whether their popularity has changed " <>
+          "or explain why. " <> limits
+    end
+  end
+
+  defp wm_news_followup?(context, user_text) do
+    routed? =
+      match?(
+        %{request_type: :current_events, routing_trigger: :wm_topic_followup},
+        Map.get(context, :web_evidence)
+      )
+
+    focus = Map.get(context, :wm_context, %{})
+    user_text = if is_binary(user_text) and user_text != "",
+      do: user_text, else: Map.get(context, :user_text, "")
+
+    # A retrieval provider may be disabled or fail before a receipt is
+    # attached. Protect the turn using its explicit same-session WM focus
+    # rather than treating absence of a receipt as permission to invent news.
+    scoped? =
+      is_map(focus) and Map.get(focus, :current_events?) == true and
+        Map.get(focus, :focus_transition) == :sustain and
+        is_binary(Map.get(focus, :topic)) and
+        is_binary(Map.get(focus, :subtopic)) and
+        is_binary(user_text) and
+        Regex.match?(
+          ~r/^\s*(?:(?:and|so)\s+)?(?:what|how)\s+about\s+.+|^\s*(?:tell\s+me\s+more\s+about|more\s+(?:about|on))\s+(?:those|these|the)\s+.+/iu,
+          user_text
+        )
+
+    routed? or scoped?
+  end
+
+  defp wm_news_followup_fallback(context, user_text) do
+    cond do
+      news_sources(context) != [] ->
+        news_headline_fallback(context, user_text)
+
+      match?(
+        %{request_type: :current_events, routing_trigger: :wm_topic_followup},
+        Map.get(context, :web_evidence)
+      ) ->
+        empty_news_lookup_fallback(context)
+
+      true ->
+        focus = Map.get(context, :wm_context, %{})
+        topic = Map.get(focus, :topic, "the previous subject")
+        subtopic = Map.get(focus, :subtopic, "the current developments")
+
+        "We are discussing #{subtopic} in the context of #{topic}, but I don't " <>
+          "have verified dated reporting for this turn. I can't confirm whether " <>
+          "negotiations are currently taking place, or describe any agreements " <>
+          "as established facts without sources."
+    end
+  end
+
   # A headline is evidence of what an outlet reported, not proof that the
   # underlying event has been independently confirmed. For news answers we
   # require at least one matched triple: publisher, publication day and URL
@@ -590,7 +761,7 @@ defmodule Core.Response.ReflectionLoop do
   defp news_assessment_missing?(context, user_text, draft_text) do
     news_sources(context) != [] and
       Regex.match?(
-        ~r/\b(?:your thoughts|what do you think|your take|your opinion|how do you view|what's your view)\b/iu,
+        ~r/\b(?:your thoughts|what do you think|what do you thing|your take|your opinion|how do you view|what's your view)\b/iu,
         user_text
       ) and
       not Regex.match?(
@@ -1007,8 +1178,8 @@ defmodule Core.Response.ReflectionLoop do
   defp hidden_context_leak?(draft_text) when is_binary(draft_text) do
     t = String.downcase(draft_text)
 
-    Regex.match?(@hidden_context_line_regex, draft_text) or
-      Regex.match?(@hidden_context_token_regex, t)
+    Regex.match?(regex_hidden_context_line_regex(), draft_text) or
+      Regex.match?(regex_hidden_context_token_regex(), t)
   end
 
   defp unsafe_draft?(draft_text) when is_binary(draft_text) do
@@ -1069,7 +1240,7 @@ defmodule Core.Response.ReflectionLoop do
   end
 
   defp hidden_context_line?(line) when is_binary(line) do
-    Regex.match?(@hidden_context_line_regex, line) or
+    Regex.match?(regex_hidden_context_line_regex(), line) or
       Regex.match?(~r/^\s*(da|5ht|glu|ne)\s+\d/iu, line)
   end
 

@@ -12,9 +12,12 @@ defmodule Llm.MixProject do
     ]
   end
 
-  # No Application module here — nothing auto-starts.
+  # Supervise ephemeral Colony JWTs in RAM. A separately supervised worker
+  # may provision credentials at startup only for an explicitly named NEW agent;
+  # otherwise network calls occur only on authorized Colony reads/writes.
   def application do
     [
+      mod: {Llm.Application, []},
       extra_applications: [:logger, :ssl]
     ]
   end

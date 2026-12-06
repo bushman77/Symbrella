@@ -243,6 +243,15 @@ defmodule Brain do
   def handle_call({:configure_wm, opts}, _from, state) do
     cfg2 = merge_wm_opts(state.wm_cfg, Map.new(opts))
     wm2 = WorkingMemory.trim(state.wm, cfg2.capacity)
+    removed = max(length(state.wm) - length(wm2), 0)
+
+    # Configuration changes can evict existing items. Report that retention
+    # mutation explicitly; it must never masquerade as new gate admission.
+    if removed > 0 do
+      emit_wm_update(cfg2.capacity, length(wm2), 0, removed, :configure_wm)
+      _ = safe_mood_update_wm(wm2)
+    end
+
     {:reply, :ok, %{state | wm_cfg: cfg2, wm: wm2}}
   end
 
@@ -282,7 +291,20 @@ defmodule Brain do
 
     sentence = Map.get(si, :sentence) || Map.get(si, "sentence")
     tokens0 = Map.get(si, :tokens) || Map.get(si, "tokens") || []
-    tokens1 = if is_list(tokens0), do: Tokens.normalize_tokens(tokens0, sentence), else: []
+
+    # Canonical Phase 1 tokens have already been validated against the source
+    # as byte-aligned, end-exclusive spans. STM must not rewrite their surface,
+    # index, kind or original offsets. Legacy token maps still normalize here.
+    canonical? =
+      match?(%{span_unit: :utf8_bytes, end_exclusive?: true, valid?: true},
+        Map.get(si, :tokenization))
+
+    tokens1 =
+      cond do
+        not is_list(tokens0) -> []
+        canonical? -> tokens0
+        true -> Tokens.normalize_tokens(tokens0, sentence)
+      end
 
     si2 =
       si

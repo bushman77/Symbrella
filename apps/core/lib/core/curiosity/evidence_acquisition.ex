@@ -19,7 +19,7 @@ defmodule Core.Curiosity.EvidenceAcquisition do
   @allow_test_retriever Code.ensure_loaded?(Mix) and Mix.env() == :test
 
   @max_year 2100
-  @allowed_name ~r/\A[\p{L}\p{M}\p{N}\s,'’\-.]+\z/u
+  defp regex_allowed_name, do: ~r/\A[\p{L}\p{M}\p{N}\s,'’\-.]+\z/u
 
   @type plan :: %{
     issue_id: pos_integer(),
@@ -152,12 +152,22 @@ defmodule Core.Curiosity.EvidenceAcquisition do
        do: Atom.to_string(status)
   defp provider_status(_), do: "unknown"
 
-  defp retrieve(context, opts) do
-    case Keyword.get(opts, :retriever) do
-      fun when is_function(fun, 1) and @allow_test_retriever -> fun.(context)
-      _ -> WebRetrieval.enrich(context, enabled?: true, max_attempts: 2,
-              timeout_ms: 3_500)
+  # Keep test-only injection out of the production function head entirely;
+  # Mix.env() is a compile-time setting, so a false guard is unreachable.
+  if @allow_test_retriever do
+    defp retrieve(context, opts) do
+      case Keyword.get(opts, :retriever) do
+        fun when is_function(fun, 1) -> fun.(context)
+        _ -> default_retrieve(context)
+      end
     end
+  else
+    defp retrieve(context, _opts), do: default_retrieve(context)
+  end
+
+  defp default_retrieve(context) do
+    WebRetrieval.enrich(context, enabled?: true, max_attempts: 2,
+      timeout_ms: 3_500)
   end
 
   # Match the canonical immutable parent fingerprint before treating its
@@ -256,7 +266,7 @@ defmodule Core.Curiosity.EvidenceAcquisition do
   defp valid_names?(_), do: false
 
   defp valid_name?(name) when is_binary(name),
-    do: byte_size(name) in 3..100 and Regex.match?(@allowed_name, name)
+    do: byte_size(name) in 3..100 and Regex.match?(regex_allowed_name(), name)
   defp valid_name?(_), do: false
 
   defp pair_key(subjects) do

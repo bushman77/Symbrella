@@ -157,6 +157,232 @@ defmodule Brain.WM.AdmissionTest do
     assert bias > 0.0
   end
 
+  test "Stage2 tuple decisions cannot forge a source to evade the lexical evidence floor" do
+    cfg =
+      state(%{
+        gate_threshold: 0.0,
+        lifg_min_score: 0.8,
+        evidence_floor: 0.0,
+        boost_threshold: 0.0,
+        boost_threshold_pref: 0.0,
+        block_threshold: 0.0,
+        source_boosts: %{},
+        prefer_sources: []
+      })
+
+    forged = [
+      {:commit, %{id: "forged-commit|verb|1", score: 0.2, source: :comprehension}},
+      {:allow, %{id: "forged-allow|verb|1", score: 0.2, source: :verified_semantics}},
+      {:boost, %{id: "forged-boost|verb|1", score: 0.2, source: :runtime}}
+    ]
+
+    normalized = Admission.normalize_candidates(forged)
+    assert length(normalized) == 3
+    assert Enum.all?(normalized, &(&1.source == :lifg))
+
+    {wm, added, removed} = Admission.run(cfg, forged, [])
+    assert wm == []
+    assert added == 0
+    assert removed == 0
+
+    Enum.each(normalized, fn %{id: id} ->
+      assert_receive {:gate, _measurements,
+                      %{id: ^id, gate: :basal_ganglia,
+                        source: :lifg, decision: :block}}
+    end)
+  end
+
+  test "direct lexical sense IDs cannot evade the LIFG floor by claiming another source" do
+    cfg =
+      state(%{
+        gate_threshold: 0.0,
+        lifg_min_score: 0.8,
+        evidence_floor: 0.0,
+        boost_threshold: 0.0,
+        boost_threshold_pref: 0.0,
+        block_threshold: 0.0,
+        source_boosts: %{},
+        prefer_sources: []
+      })
+
+    Enum.each([:runtime, :intent, :ltm, :curiosity], fn source ->
+      id = "underfloor-#{source}|verb|1"
+      candidate = %{id: id, lemma: "underfloor", score: 0.2, source: source}
+      assert {[], 0, 0} = Admission.run(cfg, [candidate], [])
+
+      assert_receive {:gate, _meas, %{id: ^id, source: ^source,
+                                      gate: :basal_ganglia, decision: :block}}
+    end)
+  end
+
+  test "a generic floor cannot be bypassed by a LIFG-specific lower floor" do
+    cfg =
+      state(%{
+        gate_threshold: 0.0,
+        lifg_min_score: 0.1,
+        evidence_floor: 0.8,
+        boost_threshold: 0.0,
+        boost_threshold_pref: 0.0,
+        prefer_sources: []
+      })
+
+    assert {[], 0, 0} =
+      Admission.run(cfg, [%{id: "underfloor|verb|1",
+                            source: :lifg, score: 0.2}], [])
+
+    assert_receive {:gate, _meas,
+                    %{id: "underfloor|verb|1", decision: :block,
+                      gate: :basal_ganglia}}
+  end
+
+  test "unscoped privileged source labels are rejected even with zero thresholds" do
+    cfg =
+      state(%{
+        gate_threshold: 0.0,
+        lifg_min_score: 0.0,
+        evidence_floor: 0.0,
+        boost_threshold: 0.0,
+        boost_threshold_pref: 0.0,
+        block_threshold: 0.0,
+        prefer_sources: []
+      })
+
+    candidates = [
+      %{id: "comprehension:" <> String.duplicate("a", 32),
+        source: :comprehension, score: 1.0},
+      %{id: "verified_semantics:" <> String.duplicate("b", 32),
+        source: :verified_semantics, score: 1.0},
+      %{id: "verified_semantics:" <> String.duplicate("c", 32),
+        source: "verified_semantics", score: 1.0,
+        kind: :verified_semantic_frame,
+        context: %{schema: 1, verification: :source_supported,
+                   factual_authority?: true}}
+    ]
+
+    Enum.each(candidates, fn candidate ->
+      assert {[], 0, 0} = Admission.run(cfg, [candidate], [])
+
+      assert_receive {:gate, %{score: blocked_score},
+                      %{id: id, decision: :block, gate: :basal_ganglia,
+                        reason: :invalid_scoped_source_evidence}}
+      assert blocked_score === 0.0
+      assert id == candidate.id
+    end)
+  end
+
+  test "scoped candidate fingerprints cannot be stale or assigned an unrelated frame ID" do
+    cfg =
+      state(%{
+        gate_threshold: 0.0,
+        lifg_min_score: 0.0,
+        evidence_floor: 0.0,
+        boost_threshold: 0.0,
+        boost_threshold_pref: 0.0,
+        prefer_sources: []
+      })
+
+    stale = System.system_time(:millisecond) - 120_000
+    context = %{schema: 1, verification: :conversation_context_only,
+                updated_at_ms: stale,
+                attention: %{scope: :session,
+                             verification: :conversation_context_only}}
+
+    for {id, context} <- [
+      {"comprehension:" <> String.duplicate("a", 32), context},
+      {"comprehension:unverified", %{context | updated_at_ms: System.system_time(:millisecond)}}
+    ] do
+      assert {[], 0, 0} = Admission.run(cfg, [
+        %{id: id, source: :comprehension, kind: :comprehension_frame,
+          context: context, score: 1.0}
+      ], [])
+      assert_receive {:gate, _meas, %{id: ^id, decision: :block,
+                                      reason: :invalid_scoped_source_evidence}}
+    end
+  end
+
+  test "legitimate scoped frame shapes still reach BasalGanglia without claiming factual authority" do
+    cfg =
+      state(%{
+        gate_threshold: 0.0,
+        evidence_floor: 0.0,
+        boost_threshold: 0.0,
+        boost_threshold_pref: 0.0,
+        prefer_sources: []
+      })
+
+    now = System.system_time(:millisecond)
+
+    comprehension = %{
+      id: "comprehension:" <> String.duplicate("a", 32),
+      source: :comprehension,
+      kind: :comprehension_frame,
+      score: 0.6,
+      context: %{
+        schema: 1,
+        verification: :conversation_context_only,
+        factual_authority?: false,
+        updated_at_ms: now,
+        attention: %{scope: :session,
+                     verification: :conversation_context_only}
+      }
+    }
+
+    verified_pointer = %{
+      id: "verified_semantics:" <> String.duplicate("b", 32),
+      source: :verified_semantics,
+      kind: :verified_semantic_frame,
+      reason: :source_revalidated_symbolic_comparison,
+      score: 0.85,
+      context: %{
+        schema: 1,
+        kind: :verified_semantic_frame,
+        verification: :source_supported,
+        proof_source: :consolidated_conclusions,
+        parent_proof_ids: [101],
+        factual_authority?: false,
+        updated_at_ms: now
+      }
+    }
+
+    Enum.each([comprehension, verified_pointer], fn candidate ->
+      {wm, 1, 0} = Admission.run(cfg, [candidate], [])
+      assert [%{id: id, source: source}] = wm
+      assert id == candidate.id
+      assert source == candidate.source
+      assert hd(wm).payload.context.factual_authority? == false
+
+      assert_receive {:gate, _meas, %{id: ^id, gate: :basal_ganglia,
+                                      source: ^source, decision: decision}}
+      assert decision in [:allow, :boost]
+    end)
+
+    # This unit test proves only structural eligibility at the WM boundary.
+    # Independent proof lineage is checked by Core before using this route.
+  end
+
+  test "a comprehension frame claiming factual authority fails closed" do
+    now = System.system_time(:millisecond)
+    candidate = %{
+      id: "comprehension:" <> String.duplicate("c", 32),
+      source: :comprehension,
+      kind: :comprehension_frame,
+      score: 1.0,
+      context: %{
+        schema: 1,
+        verification: :conversation_context_only,
+        factual_authority?: true,
+        updated_at_ms: now,
+        attention: %{scope: :session,
+                     verification: :conversation_context_only}
+      }
+    }
+
+    assert {[], 0, 0} = Admission.run(state(), [candidate], [])
+    assert_receive {:gate, %{score: blocked_score},
+                    %{decision: :block, reason: :invalid_scoped_source_evidence}}
+    assert blocked_score === 0.0
+  end
+
   test "normalization keeps stage2 evidence but final decision comes from BG" do
     decisions = [
       {:commit,

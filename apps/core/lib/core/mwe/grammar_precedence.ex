@@ -50,8 +50,18 @@ defmodule Core.MWE.GrammarPrecedence do
     poses = List.wrap(pos) |> Enum.map(&normalize_pos/1)
 
     cond do
+      phrase == "what is it" and "interjection" in poses ->
+        # When a lexical verb follows "what is it", the words form a
+        # compositional question ("What is it used for?" / "What is it
+        # sitting on?"). Promoting the shorter dictionary phrase would
+        # swallow the interrogative subject and leave the predicate detached.
+        Regex.match?(~r/^\s*what\s+is\s+it\s+\p{L}+(?:\s|\?|$)/iu, sentence)
+
       phrase == "is it" and "interjection" in poses ->
-        Regex.match?(~r/^\s*is\s+it\s+.+\?/iu, sentence)
+        # The full copular construction supplies independent grammatical
+        # evidence even when chat input omits a question mark.
+        is_map(Core.Syntax.Signatures.polar_location_question(si)) or
+          Regex.match?(~r/^\s*is\s+it\s+.+\?/iu, sentence)
 
       phrase == "close to" and "adverb" in poses ->
         Regex.match?(~r/^\s*(?:is|was)\s+it\s+close\s+to\s+.+\?/iu, sentence)

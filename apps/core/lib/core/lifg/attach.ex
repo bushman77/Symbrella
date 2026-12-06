@@ -25,7 +25,15 @@ defmodule Core.LIFG.Attach do
   @spec run_and_attach(map(), keyword()) :: map()
   def run_and_attach(%{tokens: tokens} = si, lifg_opts) when is_list(tokens) do
     # Pass intent bias downstream (non-breaking; ignored if unused)
-    lifg_opts2 = Keyword.put(lifg_opts, :intent_bias, Map.get(si, :intent_bias, %{}))
+    # P-058 remains an opt-in experiment. Recompute constraints before
+    # virtual MWE tokens are added. A sync pMTG rerun is not yet compatible.
+    enabled? = Keyword.get(lifg_opts, :structural_pruning?, false) == true
+    pmtg_mode = Keyword.get(lifg_opts, :pmtg_mode, Application.get_env(:brain, :pmtg_mode, :boost))
+    constraints = if enabled? and pmtg_mode != :rerun,
+      do: Core.Syntax.CandidatePruning.plan(si), else: []
+    lifg_opts2 = lifg_opts
+      |> Keyword.put(:intent_bias, Map.get(si, :intent_bias, %{}))
+      |> Keyword.put(:structural_pruning_plan, constraints)
 
     {lifg_input, virtual_mwes} = Core.MWE.LIFGBridge.prepare(si, lifg_opts)
 
@@ -139,18 +147,36 @@ defmodule Core.LIFG.Attach do
                 candidate_field(chosen_candidate, [:definition, :def, :gloss, :meaning]),
               example: candidate_field(chosen_candidate, [:example, :ex, :usage, :sample]),
               alt_ids: alt_ids,
+              # Keep the original Stage1 competition separate from any Core
+              # POS/tie-break selection. Consumers evaluate against current ID.
+              lexical_competition: Map.get(ch, :lexical_competition),
               semantic_control: Map.get(ch, :semantic_control),
+              usage_register: Map.get(ch, :usage_register),
+              spatial_pp: Map.get(ch, :spatial_pp),
               sense_focus: Map.get(ch, :sense_focus),
+              definition_context_evidence: Map.get(ch, :definition_context_evidence, []),
               # Full Stage1 post-softmax distribution. A second-pass LIFG
               # update requires this exact prior, not the winning score alone.
               candidate_probs:
                 if(is_map(scores) and
                     (map_size(scores) <= 64 or
                        (Keyword.get(lifg_opts, :synapse_eval_full_scores?, false) == true and
-                          map_size(scores) <= 256)),
+                          map_size(scores) <= 256) or
+                        ((supported_role_conflict?(si_after, token_index, chosen_id2) or
+                          conceptual_slot?(si_after, token_index)) and
+                         map_size(scores) <= 256)),
                   do: scores, else: nil),
               score: score2
             }
+            |> then(fn choice ->
+              pruning = Map.get(si_after, :candidate_pruning) || %{}
+              if Enum.any?(List.wrap(Map.get(pruning, :eliminations)),
+                  &(&1.token_index == token_index)) do
+                Map.put(choice, :score_kind, :conditional_on_structural_pruning)
+              else
+                choice
+              end
+            end)
           end)
 
         {word_choices, mwe_choices} =
@@ -173,6 +199,9 @@ defmodule Core.LIFG.Attach do
           end
 
         si_clean
+        # Restore the read-only attention projection from the pre-LIFG SI.
+        # It must not be mistaken for a replacement candidate slate.
+        |> Map.put(:lexical_focus, Map.get(si, :lexical_focus))
         |> Map.put(:mwe_lexicon, Map.get(si, :mwe_lexicon, []))
         |> Map.put(:mwe_choices, mwe_choices)
         |> Map.put(:atl_slate, slate)
@@ -197,6 +226,31 @@ defmodule Core.LIFG.Attach do
   end
 
   def run_and_attach(si, _lifg_opts), do: si
+
+  # Preserve complete priors for bounded conceptual modifier and predicate slots.
+  defp conceptual_slot?(si, index) do
+    Enum.any?(List.wrap(Map.get(si, :sentence_signatures)), fn
+      %{id: :noun_phrase, source: :core_syntax,
+        roles: %{determiner: _, modifier: modifier, head: head},
+        required_features: %{modifier: [:pos_adjective], head: [:pos_noun]}} ->
+        index in [modifier, head]
+      %{id: :finite_pp_clause, source: :core_syntax,
+        roles: %{subject_head: subject, predicate: predicate}} ->
+        index in [subject, predicate]
+      _ -> false
+    end)
+  end
+
+  defp supported_role_conflict?(si, index, chosen_id) do
+    case Map.get(si, :role_competition) do
+      %{source: :core_syntax_and_attested_dictionary_pos, roles: roles} when is_map(roles) ->
+        case Map.get(roles, index) do
+          %{status: :supported, pos: pos} -> id_pos(chosen_id) != pos
+          _ -> false
+        end
+      _ -> false
+    end
+  end
 
   # Compare the complete lexical word choices with the validated semantic
   # MWE view. Only Core.MWE.Decisions may suppress words from semantic_choices.

@@ -60,6 +60,74 @@ defmodule Brain.LIFG.RoleCompetitionTest do
     }
   end
 
+  test "LIFG observes an unresolved progressive gap without inventing a candidate or POS boost" do
+    signature = %{
+      id: :progressive_lexical_gap_candidate,
+      source_span_sha256:
+        (:crypto.hash(:sha256, "the fox is flarping on the fence")
+          |> Base.encode16(case: :lower)),
+      source: :core_syntax, span: {0, 6},
+      roles: %{
+        subject_determiner: 0, subject_head: 1, auxiliary: 2,
+        predicate: 3, preposition: 4, location_determiner: 5,
+        location_head: 6
+      },
+      evidence: [:contiguous_surface, :attested_nominal_subject,
+        :unresolved_progressive_predicate, :attested_preposition,
+        :attested_nominal_location]
+    }
+
+    si = %{
+      tokens: token_words(~w(The fox is flarping on the fence)),
+      active_cells: [
+        cell("the", "determiner"),
+        cell("fox", "noun"),
+        cell("is", "verb"),
+        cell("on", "preposition"),
+        cell("fence", "noun")
+      ],
+      sentence_signatures: [signature]
+    }
+
+    observed = RoleCompetition.resolve(si)
+    assert observed.roles == %{}
+    assert %{status: :unresolved, role: :predicate,
+             token_index: 3, lexical_pos_verified?: false,
+             exact_dictionary_sense_verified?: false,
+             factual_authority?: false} = observed.unresolved_roles[3]
+    refute Map.has_key?(observed.unresolved_roles[3], :pos)
+    refute Map.has_key?(observed.unresolved_roles[3], :sense_id)
+
+    logits = %{"flarping|phrase|fallback" => 0.41,
+      "fox|noun|1" => 0.53}
+    context = GrammarEvidence.prepare(Map.put(si, :role_competition, observed))
+    assert GrammarEvidence.apply_role_competition(logits, context, 3) == logits
+    assert GrammarEvidence.apply(logits, context, 3, 0.0) == logits
+    assert si.active_cells == [
+      cell("the", "determiner"), cell("fox", "noun"),
+      cell("is", "verb"), cell("on", "preposition"),
+      cell("fence", "noun")
+    ]
+
+    for {label, changed} <- [
+      {:no_signature, %{si | sentence_signatures: []}},
+      {:missing_subject, %{si | active_cells:
+        Enum.reject(si.active_cells, &(&1.norm == "fox"))}},
+      {:missing_preposition, %{si | active_cells:
+        Enum.reject(si.active_cells, &(&1.norm == "on"))}},
+      {:invented_predicate_cell, %{si | active_cells:
+        [cell("flarping", "verb") | si.active_cells]}},
+      {:wrong_surface, %{si | tokens: token_words(~w(The fox is dancing on the fence))}},
+      {:wrong_fingerprint, %{si | sentence_signatures:
+        [%{signature | source_span_sha256: String.duplicate("0", 64)}]}},
+      {:wrong_signature, %{si | sentence_signatures:
+        [%{signature | evidence: [:contiguous_surface]}]}}
+    ] do
+      assert RoleCompetition.resolve(changed).unresolved_roles == %{},
+        "unexpected gap observation: #{label}"
+    end
+  end
+
   test "full determiner-adjective-noun interpretation outranks shorter incompatible phrase hypotheses" do
     si = light_input()
     result = RoleCompetition.resolve(si)
@@ -149,4 +217,97 @@ defmodule Brain.LIFG.RoleCompetitionTest do
     refute Map.has_key?(result, :selected_senses)
     refute Map.has_key?(result, :verified_facts)
   end
+
+  test "full definition command resolves both POS conflicts with exact dictionary IDs" do
+    cells = [
+      cell("define", "noun"), cell("define", "verb"),
+      cell("artist", "noun"), cell("artist", "proper_noun")
+    ]
+
+    signature = %{
+      id: :definition_imperative, source: :core_syntax,
+      span: {0, 1}, roles: %{predicate: 0, object_head: 1},
+      evidence: [:complete_imperative_surface, :explicit_definition_command,
+                 :attested_verb_alternative, :attested_common_noun_object]
+    }
+
+    si = %{
+      intent: :define, sentence: "define artist",
+      tokens: token_words(["define", "artist"]), active_cells: cells,
+      sentence_signatures: [signature]
+    }
+    resolved = RoleCompetition.resolve(si)
+
+    assert %{pos: "verb", basis: :definition_imperative_predicate,
+             status: :supported} = resolved.roles[0]
+    assert %{pos: "noun", basis: :definition_imperative_object,
+             status: :supported} = resolved.roles[1]
+
+    ctx = GrammarEvidence.prepare(Map.put(si, :role_competition, resolved))
+
+    predicate = GrammarEvidence.apply_role_competition(
+      %{"define|noun|1" => 0.40, "define|verb|1" => 0.30}, ctx, 0)
+    assert predicate["define|verb|1"] > predicate["define|noun|1"]
+
+    object = GrammarEvidence.apply_role_competition(
+      %{"artist|noun|1" => 0.30, "artist|proper_noun|1" => 0.32}, ctx, 1)
+    assert object["artist|noun|1"] > object["artist|proper_noun|1"]
+
+    refute Map.has_key?(resolved.roles[0], :sense_id)
+    refute Map.has_key?(resolved.roles[1], :sense_id)
+
+    assert RoleCompetition.resolve(%{si | active_cells:
+      Enum.reject(cells, &(&1.pos == "noun" and &1.norm == "artist"))}).roles == %{}
+    assert RoleCompetition.resolve(%{si | intent: :unknown}).roles == %{}
+    assert RoleCompetition.resolve(%{si | sentence_signatures: []}).roles == %{}
+
+    # Recheck the determiner witness even for a caller-supplied signature.
+    with_determiner = %{
+      si | tokens: token_words(["define", "the", "artist"]),
+           sentence: "define the artist",
+           sentence_signatures: [%{signature |
+             span: {0, 2},
+             roles: %{predicate: 0, object_determiner: 1, object_head: 2}}]
+    }
+    assert RoleCompetition.resolve(with_determiner).roles == %{}
+
+    checked = %{with_determiner |
+      active_cells: [cell("the", "determiner") | cells]}
+    assert %{pos: "noun", status: :supported} =
+      RoleCompetition.resolve(checked).roles[2]
+  end
+
+
+  test "polite :command correctly adjudicates both dictionary POS conflicts" do
+    cells = [
+      cell("please", "adverb"),
+      cell("define", "noun"), cell("define", "verb"),
+      cell("artist", "noun"), cell("artist", "proper_noun")
+    ]
+    tokens = token_words(["please", "define", "artist"])
+    signature = %{
+      id: :definition_imperative,
+      source: :core_syntax, span: {0, 2},
+      roles: %{predicate: 1, object_head: 2},
+      evidence: [:complete_imperative_surface, :explicit_definition_command,
+                 :attested_verb_alternative, :attested_common_noun_object]
+    }
+    si = %{
+      intent: :command, sentence: "please define artist",
+      tokens: tokens, active_cells: cells, sentence_signatures: [signature]
+    }
+    resolved = RoleCompetition.resolve(si)
+    assert %{pos: "verb", basis: :definition_imperative_predicate} =
+      resolved.roles[1]
+    assert %{pos: "noun", basis: :definition_imperative_object} =
+      resolved.roles[2]
+
+    scores = %{"artist|proper_noun|1" => 0.34, "artist|noun|1" => 0.23}
+    ranked = GrammarEvidence.apply_role_competition(
+      scores, GrammarEvidence.prepare(Map.put(si, :role_competition, resolved)), 2)
+    assert ranked["artist|noun|1"] > ranked["artist|proper_noun|1"]
+    assert Map.keys(scores) == Map.keys(ranked)
+    assert RoleCompetition.resolve(%{si | intent: :unknown}).roles == %{}
+  end
+
 end

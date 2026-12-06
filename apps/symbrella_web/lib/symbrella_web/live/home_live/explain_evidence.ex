@@ -30,6 +30,8 @@ defmodule SymbrellaWeb.HomeLive.ExplainEvidence do
 
     result = %{
       runtime: runtime(si),
+      provisional_interpretation: get(si, :provisional_interpretation),
+      discourse_reference: get(si, :discourse_reference),
       verified_phrasal_meanings: verified_meanings(si),
       semantic_winners:
         rows(si, :semantic_choices,
@@ -72,7 +74,16 @@ defmodule SymbrellaWeb.HomeLive.ExplainEvidence do
                                 :particle_position, :dictionary_check, :verified?]))
     }
 
-    if empty?(result), do: %{}, else: result
+    if empty?(result), do: %{}, else: maybe_put_pos_tags(result, si)
+  end
+
+  # P-036 shadow tagger output; only added when present so existing
+  # evidence payloads are unchanged.
+  defp maybe_put_pos_tags(result, si) do
+    case si |> get(:pos_tags, []) |> list() do
+      [] -> result
+      tags -> Map.put(result, :pos_tags, Enum.map(tags, &pick(&1, [:token_index, :word, :tag, :candidates])))
+    end
   end
 
   defp substantive_cognition?(si) do
@@ -199,6 +210,7 @@ defmodule SymbrellaWeb.HomeLive.ExplainEvidence do
 
   defp empty?(result) do
     result.runtime == %{} and result.verified_phrasal_meanings == [] and
+      is_nil(result.provisional_interpretation) and is_nil(result.discourse_reference) and
       result.semantic_winners == [] and result.lexical_winners == [] and
       result.comprehension == nil and result.semantic_sense_shadow == nil and
       result.semantic_cohort == nil and

@@ -14,6 +14,92 @@ defmodule Brain.LIFG.GrammarEvidenceTest do
   defp context(signatures), do: GE.prepare(%{active_cells: @cells, sentence_signatures: signatures})
   defp sign(id, roles), do: %{id: id, roles: roles}
 
+  test "complete bounded past transitive boosts only an existing verb candidate" do
+    sig = %{
+      id: :bounded_regular_past_transitive,
+      source: :core_syntax,
+      span: {0, 4},
+      roles: %{
+        subject_determiner: 0, subject_head: 1, predicate: 2,
+        object_determiner: 3, object_head: 4
+      },
+      evidence: [
+        :contiguous_surface, :attested_nominal_subject,
+        :attested_dictionary_verb, :bounded_past_surface,
+        :attested_nominal_object
+      ]
+    }
+
+    cells = [
+      %{id: "verified|noun|1", norm: "verified", pos: "noun"},
+      %{id: "verified|verb|3", norm: "verified", pos: "verb"}
+    ]
+
+    scores = %{"verified|noun|1" => 0.42, "verified|verb|3" => 0.20}
+    ctx = GE.prepare(%{active_cells: cells, sentence_signatures: [sig]})
+    result = GE.apply_bounded_past_transitive(scores, ctx, 2)
+
+    assert result["verified|verb|3"] > result["verified|noun|1"]
+    assert result["verified|noun|1"] == 0.42
+    assert Map.keys(result) |> Enum.sort() == Map.keys(scores) |> Enum.sort()
+    assert GE.apply_bounded_past_transitive(scores, ctx, 3) == scores
+
+    incomplete = %{sig | evidence: List.delete(sig.evidence, :attested_nominal_object)}
+    incomplete_ctx = GE.prepare(%{active_cells: cells, sentence_signatures: [incomplete]})
+    assert GE.apply_bounded_past_transitive(scores, incomplete_ctx, 2) == scores
+
+    missing_verb = GE.prepare(%{active_cells: [hd(cells)], sentence_signatures: [sig]})
+    assert GE.apply_bounded_past_transitive(scores, missing_verb, 2) == scores
+  end
+
+  test "complete copular relative clause boosts only an attested noun complement" do
+    sig = %{
+      id: :copular_relative_classification,
+      source: :core_syntax,
+      span: {0, 6},
+      roles: %{
+        subject_head: 0, copula: 1, complement_head: 2,
+        relative_marker: 3, relative_verb: 4,
+        object_determiner: 5, object_head: 6
+      },
+      evidence: [
+        :contiguous_surface, :attested_subject_noun,
+        :attested_copular_be, :attested_complement_noun,
+        :explicit_relative_clause, :attested_relative_verb,
+        :attested_object_noun
+      ]
+    }
+
+    ctx =
+      GE.prepare(%{
+        active_cells: [
+          %{id: "lines|noun|1", pos: "noun"},
+          %{id: "lines|proper_noun|1", pos: "proper_noun"}
+        ],
+        sentence_signatures: [sig]
+      })
+
+    scores = %{"lines|noun|1" => 0.20, "lines|proper_noun|1" => 0.35}
+    boosted = GE.apply_copular_relative(scores, ctx, 2)
+
+    assert boosted["lines|noun|1"] > boosted["lines|proper_noun|1"]
+    assert boosted["lines|proper_noun|1"] == 0.35
+    assert Map.keys(boosted) |> Enum.sort() == Map.keys(scores) |> Enum.sort()
+    assert GE.apply_copular_relative(scores, ctx, 0) == scores
+
+    missing_evidence =
+      %{sig | evidence: List.delete(sig.evidence, :attested_relative_verb)}
+    assert GE.apply_copular_relative(scores, GE.prepare(%{
+      active_cells: [%{id: "lines|noun|1", pos: "noun"}],
+      sentence_signatures: [missing_evidence]
+    }), 2) == scores
+
+    assert GE.apply_copular_relative(scores, GE.prepare(%{
+      active_cells: [%{id: "lines|proper_noun|1", pos: "proper_noun"}],
+      sentence_signatures: [sig]
+    }), 2) == scores
+  end
+
   test "weight zero preserves exact scores" do
     ctx = context([sign(:finite_past_candidate, %{verb: 1})])
     assert GE.apply(@scores, ctx, 1, 0.0) == @scores
@@ -296,6 +382,29 @@ defmodule Brain.LIFG.GrammarEvidenceTest do
     incomplete = put_in(signature, [:evidence], [:attested_finite_present_verb])
     assert GE.apply_finite_present(scores,
              GE.prepare(%{active_cells: cells, sentence_signatures: [incomplete]}), 2) == scores
+  end
+
+
+  test "POS grammar evidence does not saturate away distinctions between noun senses" do
+    signature = %{
+      id: :noun_phrase,
+      roles: %{head: 2},
+      required_features: %{head: [:pos_noun]}
+    }
+
+    financial = "bank|noun|1"
+    gambling = "bank|noun|5"
+    verb = "bank|verb|1"
+
+    initial = %{financial => 0.933, gambling => 0.861, verb => 0.83}
+    ctx = context([signature])
+    boosted = GE.apply(initial, ctx, 2, 1.0)
+
+    assert boosted[financial] > 1.0
+    assert boosted[gambling] > 1.0
+    assert boosted[financial] > boosted[gambling]
+    assert_in_delta boosted[financial] - boosted[gambling], 0.072, 1.0e-8
+    assert boosted[verb] == initial[verb]
   end
 
 end

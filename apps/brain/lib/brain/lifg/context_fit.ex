@@ -56,10 +56,11 @@ defmodule Brain.LIFG.ContextFit do
     she should so some than that the their theirs them
     then there these they this those to too us was we
     were what when where which who whom whose why will
+    went gone going go
     with would you your yours
   ))
 
-  @token_re ~r/[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/u
+  defp regex_token_re, do: ~r/[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/u
 
   @type explanation :: %{
           score: float(),
@@ -144,6 +145,26 @@ defmodule Brain.LIFG.ContextFit do
         {field, exact_strength + 0.5 * max(total_strength - exact_strength, 0.0)}
       end)
 
+    # P-031: optional neighbour-gloss context (extended-Lesk style). Terms
+    # from other tokens' leading dictionary glosses that are NOT already
+    # literal sentence context may add evidence at half the incremental
+    # strength of a literal match. Absent/empty option => byte-identical.
+    morphology = Keyword.get(opts, :predicate_morphology)
+    morphology_cue = morphology_match(morphology, context, evidence, target)
+    neighbors = List.wrap(Keyword.get(opts, :neighbor_context, []))
+    neighbors = if is_binary(morphology_cue), do: [morphology_cue | neighbors], else: neighbors
+
+    {component_scores, neighbor_gloss_matches} =
+      apply_neighbor_context(
+        component_scores,
+        unique_matches,
+        evidence,
+        context,
+        target,
+        weights,
+        neighbors
+      )
+
     contributions =
       Map.new(@default_weights, fn {field, _default_weight} ->
         weight = Map.get(weights, field, 0.0)
@@ -152,36 +173,314 @@ defmodule Brain.LIFG.ContextFit do
         {field, weight * component}
       end)
 
+    # Production evidence: only an attested grammatical cue combined with
+    # information in THIS candidate's definition can contribute. Never treat
+    # a shared topic word as a verified semantic relationship.
+    role = Brain.LIFG.DefinitionRoleCompatibility.evaluate(sentence, target, candidate)
+    role_bonus = role.bonus
+
     score =
       contributions
       |> Map.values()
       |> Enum.sum()
+      |> Kernel.+(role_bonus)
       |> clamp01()
 
     %{
       score: round_score(score),
+      definition_role: role,
       context_terms: context |> MapSet.to_list() |> Enum.sort(),
       matches: matches,
       unique_matches: unique_matches,
       component_scores: round_map(component_scores),
-      contributions: round_map(contributions),
+      contributions: Map.put(round_map(contributions), :definition_role, round_score(role_bonus)),
       weights: weights,
       antonym_matches: overlap(context, evidence.antonyms)
     }
+    |> maybe_put_neighbor_matches(neighbor_gloss_matches)
+    |> then(fn report ->
+      if is_binary(morphology_cue),
+        do: Map.put(report, :predicate_morphology, Map.put(morphology, :matched_form, morphology_cue)),
+        else: report
+    end)
   end
 
   def explain(_sentence, _target, _candidate, _opts) do
     %{
       score: 0.0,
       context_terms: [],
+      definition_role: %{applied?: false, bonus: 0.0, reason: :invalid_input},
       matches: empty_match_map(),
       unique_matches: empty_match_map(),
       component_scores: empty_score_map(),
-      contributions: empty_score_map(),
+      contributions: Map.put(empty_score_map(), :definition_role, 0.0),
       weights: @default_weights,
       antonym_matches: []
     }
   end
+
+  @doc """
+  Dictionary-attested finite predicate roots, scoped only to the subject
+  of a supported complete clause. Never infer a root from spelling alone,
+  and never use the selected dictionary winner as its own evidence.
+  """
+  def predicate_morphology(%{} = si) do
+    roles = case Map.get(si, :role_competition) do
+      %{source: :core_syntax_and_attested_dictionary_pos, roles: roles} when is_map(roles) -> roles
+      _ -> %{}
+    end
+
+    Enum.reduce(roles, %{}, fn
+      {subject, %{status: :supported, role: :subject_head, pos: "noun",
+        basis: :complete_finite_pp_clause, span: span}}, acc ->
+        case Map.get(roles, subject + 1) do
+          %{status: :supported, pos: "verb", role: :predicate, span: predicate_span} ->
+            # Compatible finite-predicate proposals can have different bases.
+            if compatible_predicate_span?(span, predicate_span, subject + 1) do
+            witnesses = predicate_root_witnesses(si, subject + 1)
+            case witnesses |> Enum.map(& &1.root) |> Enum.uniq() do
+              [root] ->
+                Map.put(acc, subject, %{source: :dictionary_finite_form_of,
+                  predicate_index: subject + 1, root: root,
+                  sense_ids: witnesses |> Enum.map(& &1.id) |> Enum.uniq() |> Enum.sort()})
+              _ -> acc
+            end
+            else
+              acc
+            end
+          _ -> acc
+        end
+      _, acc -> acc
+    end)
+  end
+
+  def predicate_morphology(_), do: %{}
+
+  @doc """
+  Preserve all independently attested finite root alternatives. A nonunique
+  root must not become a scalar context cue. P-060 can instead compare the
+  original subject and predicate candidates jointly.
+  """
+  def predicate_root_witnesses(si, index) when is_map(si) and is_integer(index) do
+    {word, cells} = predicate_records(si, index)
+    cells |> Enum.flat_map(&finite_form_roots(&1, word)) |> Enum.uniq()
+    |> Enum.sort_by(&{&1.root, &1.id})
+  end
+  def predicate_root_witnesses(_, _), do: []
+
+  defp predicate_records(si, index) do
+    token = Enum.find(List.wrap(Map.get(si, :tokens)), fn t ->
+      Map.get(t, :index) == index and Map.get(t, :n, 1) == 1
+    end)
+    surface = if is_map(token), do: Map.get(token, :phrase)
+    word = if is_binary(surface), do: surface |> String.downcase() |> String.trim()
+      |> String.replace(~r/^\p{P}+|\p{P}+$/u, "")
+    buckets = Map.get(si, :sense_candidates) || %{}
+    cells = List.wrap(Map.get(si, :active_cells)) ++
+      List.wrap(Map.get(buckets, index) || Map.get(buckets, Integer.to_string(index)))
+    if is_binary(word) and word != "" and length(cells) <= 4096 do
+      records = Enum.filter(cells, fn cell ->
+        id = Safe.get(cell, :id)
+        is_binary(id) and String.starts_with?(id, word <> "|verb|")
+      end)
+      {word, records}
+    else
+      {word, []}
+    end
+  end
+
+  defp predicate_record_audit(si, index) do
+    {word, records} = predicate_records(si, index)
+    records
+    |> Enum.map(fn cell ->
+      gloss = Safe.get(cell, :definition)
+      %{id: Safe.get(cell, :id),
+        definition_excerpt: if(is_binary(gloss), do: String.slice(gloss, 0, 240)),
+        tags: Safe.get(cell, :semantic_atoms, []) |> List.wrap()
+          |> Enum.filter(&(is_binary(&1) and String.starts_with?(&1, "tag:"))) |> Enum.take(16),
+        extracted_roots: finite_form_roots(cell, word)}
+    end)
+    |> Enum.uniq()
+    |> Enum.sort_by(&{&1.id, &1.definition_excerpt})
+    |> Enum.take(16)
+  end
+
+  @doc "Extract finite form-of roots from one exact dictionary record."
+  def finite_form_roots(cell, surface) when is_binary(surface) do
+    word = surface |> String.downcase() |> String.trim()
+      |> String.replace(~r/^\p{P}+|\p{P}+$/u, "")
+    finite_root(cell, word)
+  end
+  def finite_form_roots(_, _), do: []
+
+  @doc "Diagnostic only: show dictionary root witnesses and actual delivery status."
+  def predicate_morphology_audit(si) when is_map(si) do
+    roles = case Map.get(si, :role_competition) do
+      %{source: :core_syntax_and_attested_dictionary_pos, roles: r} when is_map(r) -> r
+      _ -> %{}
+    end
+    roots = predicate_morphology(si)
+    List.wrap(Map.get(si, :sentence_signatures))
+    |> Enum.filter(&match?(%{id: :finite_pp_clause, source: :core_syntax,
+      roles: %{subject_head: _, predicate: _}}, &1))
+    |> Enum.take(4)
+    |> Enum.map(fn %{span: span, roles: %{subject_head: subject, predicate: predicate}} ->
+      witnesses = predicate_root_witnesses(si, predicate)
+      alternatives = witnesses |> Enum.map(& &1.root) |> Enum.uniq()
+      status = cond do
+        Map.has_key?(roots, subject) -> :delivered
+        witnesses == [] -> :no_attested_finite_root
+        length(alternatives) > 1 -> :ambiguous_root_alternatives
+        true -> :role_or_span_gate_not_satisfied
+      end
+      %{span: span, subject_index: subject, predicate_index: predicate,
+        subject_role: Map.get(roles, subject), predicate_role: Map.get(roles, predicate),
+        root_witnesses: Enum.take(witnesses, 16), root_count: length(alternatives),
+        witness_count: length(witnesses), predicate_records: predicate_record_audit(si, predicate),
+        delivered: Map.get(roots, subject), status: status}
+    end)
+  end
+  def predicate_morphology_audit(_), do: []
+
+  defp compatible_predicate_span?({first, last}, {pfirst, plast}, index)
+       when is_integer(first) and is_integer(last) and is_integer(pfirst) and
+            is_integer(plast) do
+    first <= pfirst and pfirst <= index and index <= plast and plast <= last
+  end
+
+  defp compatible_predicate_span?(_, _, _), do: false
+
+  defp finite_root(%{} = cell, word) when is_binary(word) do
+    id = Safe.get(cell, :id)
+    tags = Safe.get(cell, :semantic_atoms, []) |> List.wrap()
+    gloss = Safe.get(cell, :definition) || ""
+    if is_binary(id) and String.starts_with?(id, word <> "|verb|") and
+         not String.ends_with?(id, "|fallback") and is_binary(gloss) do
+      label = case Regex.run(~r/\A\s*(?:\([^)]{1,160}\)\s*)+/u, gloss) do
+        [prefix] -> prefix
+        _ -> ""
+      end
+      text = String.replace(gloss, ~r/\A\s*(?:\([^)]{1,160}\)\s*)+/u, "") |> String.trim()
+      attested? = "tag:form-of" in tags or Regex.match?(~r/\bform-of\b/i, label)
+      parsed = if attested?, do: Regex.run(
+        ~r/\A(?:simple past(?: tense)?(?: and past participle)?|third-person singular simple present indicative) of (\p{L}+)\s*[.]?\s*$/iu, text)
+      case parsed do
+        [_, root] -> [%{root: String.downcase(root), id: id}]
+        _ -> []
+      end
+    else
+      []
+    end
+  end
+
+  defp finite_root(_, _), do: []
+
+  # One derived cue maximum, at the existing half-weight neighbour strength.
+  # Match the root or a transparent -ing comparison spelling to THIS gloss.
+  # Do not count both forms or expand when a literal match already exists.
+  defp morphology_match(%{source: :dictionary_finite_form_of, root: root},
+         context, evidence, target) when is_binary(root) do
+    forms = [root, root <> "ing"] |> Enum.uniq()
+    excluded = MapSet.new(raw_tokens(target))
+    if Enum.any?(forms, &MapSet.member?(context, &1)) do
+      nil
+    else
+      Enum.find(forms, fn term ->
+        String.length(term) >= 3 and not MapSet.member?(excluded, term) and
+          MapSet.member?(evidence.definition, term)
+      end)
+    end
+  end
+
+  defp morphology_match(_, _, _, _), do: nil
+
+  @max_neighbor_terms 40
+
+  # P-031b: Wiktionary label/meta vocabulary and generic gloss scaffolding.
+  # Audit (COLLAB §21.1) showed these dominated neighbour matches without
+  # carrying sense-discriminating meaning. Applied to neighbour terms only;
+  # literal sentence evidence is unchanged.
+  @gloss_stopwords MapSet.new(~w(
+    countable uncountable comparable uncomparable singular plural
+    transitive intransitive ambitransitive ergative reflexive
+    colloquial informal formal slang dated archaic obsolete rare
+    nonstandard dialectal dialect regional figurative figuratively
+    literally literal idiomatic idiom humorous derogatory pejorative
+    vulgar offensive euphemistic poetic literary technical
+    alt alternative form forms spelling variant abbreviation
+    initialism acronym clipping contraction diminutive
+    surname surnames given name names
+    english british american australian canadian
+    etc especially usually often sometimes generally typically
+    chiefly mainly mostly also used use using common commonly
+    something someone somebody anything anyone thing things
+    person people one ones another other others
+    very most more less same certain simple such kind type sort
+    phrase word words sense senses meaning term terms expression
+    noun nouns verb verbs adjective adjectives adverb adverbs
+    pronoun preposition conjunction determiner article particle
+    interjection prefix suffix
+    act action state quality condition manner way
+    being having making getting doing
+    see compare synonym synonyms antonym antonyms
+    obsolete regarded referring refers relating related
+    first second third
+  ))
+
+  defp apply_neighbor_context(component_scores, unique_matches, evidence, context, target, weights, values) do
+    neighbor_terms = neighbor_terms(values, context, target)
+
+    if MapSet.size(neighbor_terms) == 0 do
+      {component_scores, nil}
+    else
+      literal_seen =
+        unique_matches |> Map.values() |> List.flatten() |> MapSet.new()
+
+      neighbor_matches =
+        @evidence_priority
+        |> Map.new(fn field ->
+          {field,
+           neighbor_terms
+           |> overlap(Map.fetch!(evidence, field))
+           |> Enum.reject(&MapSet.member?(literal_seen, &1))}
+        end)
+        |> unique_evidence_matches(weights)
+
+      scores =
+        Map.new(component_scores, fn {field, literal_component} ->
+          literal_terms = Map.get(unique_matches, field, [])
+          extra = Map.get(neighbor_matches, field, [])
+
+          gain =
+            overlap_strength(literal_terms ++ extra) - overlap_strength(literal_terms)
+
+          {field, min(literal_component + 0.5 * max(gain, 0.0), 1.0)}
+        end)
+
+      {scores, neighbor_matches}
+    end
+  end
+
+  defp neighbor_terms(values, context, target) do
+    excluded = MapSet.new(raw_tokens(target))
+
+    values
+    |> List.wrap()
+    |> Enum.filter(&is_binary/1)
+    |> Enum.flat_map(&raw_tokens/1)
+    |> reject_stopwords()
+    |> Enum.reject(&MapSet.member?(@gloss_stopwords, &1))
+    |> Enum.reject(&(String.length(&1) < 3))
+    |> Enum.reject(&(MapSet.member?(excluded, &1) or MapSet.member?(context, &1)))
+    |> Enum.uniq()
+    |> Enum.take(@max_neighbor_terms)
+    |> MapSet.new()
+  end
+
+  defp maybe_put_neighbor_matches(report, nil), do: report
+
+  defp maybe_put_neighbor_matches(report, matches),
+    do: Map.put(report, :neighbor_gloss_matches, matches)
 
   # Count each lexical context cue at most once across dictionary fields.
   # No extra linguistic evidence is manufactured by this deduplication.
@@ -215,36 +514,13 @@ defmodule Brain.LIFG.ContextFit do
   # ---------------------------------------------------------------------------
 
   defp context_terms(sentence, target) do
-    words = raw_tokens(sentence)
-    target_words = raw_tokens(target)
+    # Keep the full current sentence; syntactically relevant evidence may be
+    # more than three words away. DefinitionRoleCompatibility separately
+    # requires a bounded grammatical relation before granting role support.
+    excluded = MapSet.new(raw_tokens(target))
 
-    # Locate the target phrase in the sentence.
-    start =
-      words
-      |> Enum.with_index()
-      |> Enum.find_value(fn {_word, index} ->
-        if target_words != [] and
-             Enum.slice(words, index, length(target_words)) == target_words do
-          index
-        end
-      end)
-
-    # Keep up to three words before and after the target.
-    # Fall back to existing whole-sentence behavior if
-    # the target cannot be located.
-    local_words =
-      if is_integer(start) do
-        left = max(start - 3, 0)
-        right = min(start + length(target_words) + 2, length(words) - 1)
-
-        Enum.slice(words, left, right - left + 1)
-      else
-        words
-      end
-
-    excluded = MapSet.new(target_words)
-
-    local_words
+    sentence
+    |> raw_tokens()
     |> reject_stopwords()
     |> Enum.reject(&MapSet.member?(excluded, &1))
     |> MapSet.new()
@@ -424,7 +700,7 @@ defmodule Brain.LIFG.ContextFit do
   defp raw_tokens(text) when is_binary(text) do
     text
     |> String.downcase()
-    |> then(&Regex.scan(@token_re, &1))
+    |> then(&Regex.scan(regex_token_re(), &1))
     |> Enum.map(fn
       [token | _] -> normalize_token(token)
       _ -> ""

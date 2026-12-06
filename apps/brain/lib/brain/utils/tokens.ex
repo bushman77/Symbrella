@@ -247,11 +247,10 @@ defmodule Brain.Utils.Tokens do
         ""
 
       true ->
-        try do
-          String.slice(s, st, en - st)
-        rescue
-          _ -> ""
-        end
+        # Phase 1 spans are UTF-8 byte offsets, not grapheme indices.
+        # Legacy malformed spans must also not pass invalid UTF-8 downstream.
+        slice = binary_part(s, st, en - st)
+        if String.valid?(slice), do: slice, else: ""
     end
   end
 

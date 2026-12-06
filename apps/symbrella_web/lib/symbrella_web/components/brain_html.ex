@@ -385,8 +385,8 @@ defmodule SymbrellaWeb.BrainHTML do
           <button
             id={@copy_button_id}
             type="button"
-            phx-hook="ClipboardCopy"
             data-clipboard-target={"##{@copy_target_id}"}
+            data-clipboard-title="Blackboard feed"
             class="inline-flex items-center gap-1.5 rounded-md border border-gray-200 dark:border-gray-700 px-2.5 py-1 text-xs hover:bg-white dark:hover:bg-neutral-900 disabled:opacity-60"
             aria-label="Copy blackboard feed"
             title="Copy blackboard feed"
@@ -692,11 +692,32 @@ defmodule SymbrellaWeb.BrainHTML do
 
     empty? = items == []
 
+    focus_item =
+      Enum.find(items, fn item ->
+        payload = mget(item, :payload)
+        mget(payload, :kind) == :comprehension_frame and
+          is_map(mget(payload, :context))
+      end)
+
+    focus_context = mget(mget(focus_item, :payload), :context) || %{}
+    attention = mget(focus_context, :attention) || %{}
+    goals = mget(attention, :goal_terms) || []
+
     assigns =
       assigns
       |> assign(:wm, wm)
       |> assign(:items, items)
       |> assign(:empty?, empty?)
+      |> assign(:attention_topic, mget(focus_context, :topic))
+      |> assign(:attention_subtopic, mget(focus_context, :subtopic))
+      |> assign(:attention_current_events, mget(focus_context, :current_events?) == true)
+      |> assign(:attention_goal_active, is_list(goals) and goals != [])
+      |> assign(:attention_transition, mget(attention, :transition))
+      |> assign(:attention_salience, mget(attention, :salience))
+      |> assign(:attention_goals, if(is_list(goals), do: goals, else: []))
+      |> assign(:attention_scope, mget(attention, :scope))
+      |> assign(:attention_year, mget(mget(focus_context, :temporal_reference), :year))
+      |> assign(:attention_verification, mget(focus_context, :verification))
       |> assign(:copy_target_id, "wm-copy-target")
       |> assign(:copy_button_id, "wm-copy-btn")
 
@@ -725,14 +746,51 @@ defmodule SymbrellaWeb.BrainHTML do
           <button
             id={@copy_button_id}
             type="button"
-            phx-hook="ClipboardCopy"
             data-clipboard-target={"##{@copy_target_id}"}
+            data-clipboard-title="Working memory"
             class="inline-flex items-center gap-2 rounded-lg border border-zinc-300 px-2.5 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-800"
             aria-label="Copy working memory"
             title="Copy working memory"
           >
             Copy
           </button>
+        <% end %>
+      </div>
+
+      <div
+        id="attention-copy-target"
+        class="mt-3 rounded-xl border border-zinc-200 bg-zinc-50 p-3 text-sm dark:border-zinc-700 dark:bg-zinc-800/60"
+        data-attention-scope={@attention_scope || :none}
+      >
+        <div class="font-semibold text-zinc-800 dark:text-zinc-100">Conversational Attention</div>
+        <%= if @attention_scope == :session do %>
+          <dl class="mt-2 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-xs text-zinc-700 dark:text-zinc-200">
+            <dt class="text-zinc-500 dark:text-zinc-400">Active subject</dt>
+            <dd class="min-w-0 break-words">{@attention_topic || if(@attention_goals == [], do: "No active subject", else: "Entity-focused context")}</dd>
+            <dt :if={@attention_subtopic} class="text-zinc-500 dark:text-zinc-400">Subtopic</dt>
+            <dd :if={@attention_subtopic} class="min-w-0 break-words">{@attention_subtopic}</dd>
+            <dt class="text-zinc-500 dark:text-zinc-400">Focus transition</dt>
+            <dd>{@attention_transition || :none}</dd>
+            <dt class="text-zinc-500 dark:text-zinc-400">Goal state</dt>
+            <dd>{if(@attention_goal_active, do: "Established · attention active", else: "No attention goal · context frame only")}</dd>
+            <dt :if={@attention_current_events} class="text-zinc-500 dark:text-zinc-400">Recency</dt>
+            <dd :if={@attention_current_events}>Dated news required for factual updates</dd>
+            <dt class="text-zinc-500 dark:text-zinc-400">Salience</dt>
+            <dd>{fmt(@attention_salience)}</dd>
+            <dt class="text-zinc-500 dark:text-zinc-400">Goal terms</dt>
+            <dd class="min-w-0 break-words">{Enum.join(@attention_goals, ", ")}</dd>
+            <dt :if={@attention_year} class="text-zinc-500 dark:text-zinc-400">Year</dt>
+            <dd :if={@attention_year}>{@attention_year}</dd>
+            <dt class="text-zinc-500 dark:text-zinc-400">Gate</dt>
+            <dd>Admitted via Basal Ganglia (frame present)</dd>
+            <dt class="text-zinc-500 dark:text-zinc-400">Evidence</dt>
+            <dd>{@attention_verification || :unknown} (not verified facts)</dd>
+          </dl>
+        <% else %>
+          <p class="mt-2 text-xs text-zinc-500 dark:text-zinc-400">
+            No session-scoped conversational attention frame in the latest WM snapshot.
+            No WM gate or attention goal is established.
+          </p>
         <% end %>
       </div>
 

@@ -47,6 +47,15 @@ defmodule Core.Tools.WebRetrieval.RequestRouter do
       place = public_place_location_query(text) ->
         build(place, nil, :general_search, :structured_question)
 
+      temporal = temporal_followup_route(text, context) ->
+        temporal
+
+      scoped_news = wm_current_events_followup(text, context) ->
+        scoped_news
+
+      polling = public_polling_query(text) ->
+        build(polling, :current_events, :current_events, :public_polling_question)
+
       research = research_query(text) ->
         {query, category} = research
         build(query, nil, category, :structured_question)
@@ -59,12 +68,105 @@ defmodule Core.Tools.WebRetrieval.RequestRouter do
       current = current_events_query(text) ->
         build(current, :current_events, :current_events, :temporal_question)
 
+      # A present-tense request for an assessment of a conflict involving
+      # named parties is a request for informed current context, even without
+      # the literal words "latest", "today", or "ongoing".
+      conflict = conflict_opinion_query(text) ->
+        build(conflict, :current_events, :current_events, :conflict_opinion)
+
       true ->
         nil
     end
   end
 
   def route(_), do: nil
+
+  # An explicit year-only follow-up gets its subject from same-session WM or
+  # earlier USER turns. The previous assistant response is not evidence.
+  defp temporal_followup_route(text, context) do
+    case Regex.run(
+           ~r/^\s*(?:(?:and|so)\s+)?(?:how|what)\s+about\s+(?:in\s+)?((?:19|20)\d{2})\s*[?.!]*\s*$/iu,
+           text, capture: :all_but_first) do
+      [year_text] ->
+        year = String.to_integer(year_text)
+        focus = Map.get(context, :wm_context, %{})
+        wm_topic = if is_map(focus), do: Map.get(focus, :topic), else: nil
+        topic =
+          if is_binary(wm_topic) and String.trim(wm_topic) != "",
+            do: wm_topic,
+            else: prior_topic(context)
+
+        cond do
+          not is_binary(topic) or String.trim(topic) == "" ->
+            nil
+
+          year > Date.utc_today().year ->
+            nil
+
+          year == Date.utc_today().year and
+              Regex.match?(~r/\b(?:war|conflict|ceasefire|attacks?|fighting|elections?|protests?|crisis|news|developments?)\b/iu, topic) ->
+            build("#{topic} #{year}", :current_events, :current_events, :followup)
+
+          true ->
+            build("#{topic} #{year}", nil, :historical_reference, :followup)
+        end
+
+      _ -> nil
+    end
+  end
+
+  # Only the SAME turn's WM frame may authorize a contextual news query.
+  # An older assistant reply or an unrelated chat session is never a source
+  # for this subject. The frame stores provenance and current-events intent,
+  # not externally verified facts.
+  defp wm_current_events_followup(text, context) do
+    focus = Map.get(context, :wm_context, %{})
+
+    with %{} <- focus,
+         true <- Map.get(focus, :current_events?) == true,
+         :sustain <- Map.get(focus, :focus_transition),
+         topic when is_binary(topic) <- Map.get(focus, :topic),
+         subtopic when is_binary(subtopic) <- Map.get(focus, :subtopic),
+         true <- String.trim(topic) != "" and String.trim(subtopic) != "",
+         true <-
+           Regex.match?(
+             ~r/^\s*(?:(?:and|so)\s+)?(?:what|how)\s+about\s+.{3,96}[?!.]*\s*$|^\s*(?:tell\s+me\s+more\s+about|more\s+(?:on|about))\s+(?:those|these|the)\s+[\p{L}\p{N}][\p{L}\p{N}\s-]{2,90}[?!.]*\s*$/iu,
+             text
+           ) do
+      build("#{topic} #{subtopic}", :current_events, :current_events, :wm_topic_followup)
+    else
+      _ -> nil
+    end
+  end
+
+  @doc """
+  Detect a public person's approval or popularity question as a request for
+  dated polling evidence, not private information. RSS headlines are only
+  evidence of reporting, never a verified polling time series.
+  """
+  @spec public_polling_query(String.t()) :: String.t() | nil
+  def public_polling_query(text) when is_binary(text) do
+    pattern =
+      ~r/\b(\p{Lu}[\p{L}'’.-]{1,32}(?:\s+\p{Lu}[\p{L}'’.-]{1,32}){1,3})\s+(?:popularity|approval\s+ratings?|favo[u]?rability|poll(?:ing)?\s+(?:numbers|ratings?))\b/u
+
+    question? =
+      Regex.match?(
+        ~r/^\s*(?:can|could|would|what|why|how|is|are|has|have|tell|explain|describe|give|summari[sz]e)\b/iu,
+        text
+      )
+
+    if question? do
+      case Regex.run(pattern, text, capture: :all_but_first) do
+        [name] ->
+          name = name |> String.replace(~r/['’]s\b/u, "") |> String.trim()
+          nonempty("#{name} approval rating favorability polls trend")
+
+        _ -> nil
+      end
+    end
+  end
+
+  def public_polling_query(_), do: nil
 
   @doc "Extract a bounded current-events query without requiring an LLM."
   @spec current_events_query(String.t()) :: String.t() | nil
@@ -92,16 +194,79 @@ defmodule Core.Tools.WebRetrieval.RequestRouter do
     if temporal? and (events? or strong_news_question?) do
       text
       |> String.replace(
-        ~r/^\s*(?:what\s+(?:are\s+your\s+thoughts|do\s+you\s+think)\s+(?:on|about)|what(?:'s|\s+is)\s+your\s+(?:thoughts|take)\s+(?:on|about)|tell\s+me\s+about|what(?:'s|\s+is)\s+(?:the\s+)?latest\s+(?:on|about|with)|give\s+me\s+(?:the\s+)?(?:latest\s+)?(?:news|updates)\s+(?:on|about))\s*/iu,
+        ~r/^\s*(?:what\s+(?:are\s+your\s+thoughts|do\s+you\s+think)\s+(?:on|about)|what(?:'s|\s+is)\s+your\s+(?:thoughts|take)\s+(?:on|about)|tell\s+me{1,3}\s+about|what(?:'s|\s+is)\s+(?:the\s+)?latest\s+(?:on|about|with)|give\s+me\s+(?:the\s+)?(?:latest\s+)?(?:news|updates)\s+(?:on|about))\s*/iu,
         ""
       )
       |> String.replace(~r/\b(?:currently\s+happening|happening\s+now|right\s+now|as\s+of\s+(?:now|today|current(?:ly)?))\b/iu, "")
       |> String.replace(~r/[?!.]+$/u, "")
-      |> nonempty()
+      |> clean_prior()
     end
   end
 
   def current_events_query(_), do: nil
+
+  @doc """
+  Recognize a request for evidence about a public conflict, not a conclusion
+  that any conflict is occurring. Accept a named-party "between/with" frame
+  or a bounded two-party subject such as "the U.S. Iranian war".
+
+  "if" is accepted only with the stronger two-party conflict evidence, as a
+  narrow conversational preposition repair; the original text is unchanged.
+  Personal, fictional, hypothetical and explicitly historical disputes abstain.
+  """
+  @spec conflict_opinion_query(String.t()) :: String.t() | nil
+  def conflict_opinion_query(text) when is_binary(text) do
+    question =
+      ~r/^\s*(?:what\s+do\s+you\s+think\s+(?:about|of|if)|what\s+are\s+your\s+thoughts\s+(?:on|about)|what(?:'s|\s+is)\s+your\s+(?:take|opinion)\s+(?:on|about)|how\s+do\s+you\s+view)\s+(.+?)\s*[?!.]*\s*$/iu
+
+    case Regex.run(question, text, capture: :all_but_first) do
+      [raw] ->
+        topic = String.trim(raw)
+        # Orthographic indicators guide retrieval only. They neither
+        # identify real-world participants nor establish event occurrence.
+        initialisms =
+          Regex.replace(~r/\b([A-Z])\.([A-Z])\./u, topic, "\\1\\2")
+
+        # Users routinely type country/actor names in lowercase. Require
+        # two non-generic subject tokens instead of two capitalized names.
+        # They are search hints only, not verified identities.
+        parties =
+          initialisms
+          |> then(&Regex.scan(~r/[\p{L}\p{N}]+/u, &1))
+          |> List.flatten()
+          |> Enum.map(&String.downcase/1)
+          |> Enum.reject(&(&1 in [
+            "the", "a", "an", "between", "with", "and", "versus", "vs",
+            "of", "about", "on", "in", "over", "is", "was", "are", "were",
+            "war", "conflict", "hostilities", "fighting", "ceasefire",
+            "ongoing", "current", "currently", "possible", "potential",
+            "recent", "latest", "new", "military", "violent", "civil"
+          ]))
+          |> Enum.uniq()
+
+        conflict? =
+          Regex.match?(~r/\b(?:conflict|war|hostilities|fighting|ceasefire)\b/iu, topic)
+
+        public? =
+          not Regex.match?(
+            ~r/\b(?:my|your|our|me|you|family|friend|sister|brother|neighbour|neighbor|coworker|fictional|hypothetical|imaginary|game|movie|novel|historical)\b/iu,
+            topic
+          ) and
+          not Regex.match?(
+            ~r/\b(?:in|during|of)\s+(?:the\s+)?(?:\d{4}|(?:first|second)\s+world\s+war|nineteenth|twentieth)\b/iu,
+            topic
+          )
+
+        if conflict? and public? and length(parties) >= 2 do
+          nonempty(topic)
+        end
+
+      _ ->
+        nil
+    end
+  end
+
+  def conflict_opinion_query(_), do: nil
 
   defp explicit_request(text) do
     # A narrowly bounded directive anywhere in a correction ("No, search for
@@ -130,12 +295,13 @@ defmodule Core.Tools.WebRetrieval.RequestRouter do
     # decline routing; never send a subject-free generic RSS request.
     contextual? = unresolved_reference?(query) or topicless_news?(query)
 
-    resolved =
-      if contextual?, do: prior_topic(context), else: nonempty(query)
+    prior = if contextual?, do: prior_topic_resolution(context), else: nil
+    resolved = if contextual?, do: prior && prior.query, else: nonempty(query)
 
     if resolved do
       cond do
-        contextual? and news_intent?(original) ->
+        contextual? and
+            (news_intent?(original) or (is_map(prior) and prior.current_events?)) ->
           build(resolved, :current_events, :current_events, :explicit_search)
 
         current_events_query(resolved) ->
@@ -328,6 +494,16 @@ defmodule Core.Tools.WebRetrieval.RequestRouter do
   end
 
   defp prior_topic(context) do
+    case prior_topic_resolution(context) do
+      %{query: query} -> query
+      _ -> nil
+    end
+  end
+
+  # Keep the previous user's retrieval intent separate from the cleaned
+  # search subject. Removing "currently" from a query must not silently
+  # demote a subsequent "search for it" from news to general search.
+  defp prior_topic_resolution(context) do
     context
     |> Map.get(:retrieval_history, [])
     |> List.wrap()
@@ -341,16 +517,23 @@ defmodule Core.Tools.WebRetrieval.RequestRouter do
     |> Enum.find_value(fn prior ->
       if is_binary(prior) and substantive_topic?(prior) and
            not anaphora?(prior) do
-        case explicit_request(prior) do
-          {:explicit, query, _} when is_binary(query) and byte_size(query) >= 4 ->
-            if unresolved_reference?(query) or topicless_news?(query),
-              do: nil, else: nonempty(query)
-          _ ->
-            case current_events_query(prior) do
-              nil -> clean_prior(prior)
-              query -> query
-            end
-        end
+        news_query = current_events_query(prior)
+        current_events? = is_binary(news_query) or news_intent?(prior)
+
+        query =
+          case explicit_request(prior) do
+            {:explicit, explicit_query, _}
+            when is_binary(explicit_query) and byte_size(explicit_query) >= 4 ->
+              if unresolved_reference?(explicit_query) or topicless_news?(explicit_query),
+                do: nil, else: nonempty(explicit_query)
+
+            _ ->
+              clean_prior(news_query || prior)
+          end
+
+        if is_binary(query),
+          do: %{query: query, current_events?: current_events?},
+          else: nil
       end
     end)
   end
@@ -394,9 +577,15 @@ defmodule Core.Tools.WebRetrieval.RequestRouter do
 
   defp clean_prior(text) do
     text
+    |> String.replace(
+      ~r/^\s*(?:can|could|would)\s+you\s+(?:please\s+)?give\s+me\s+(?:(?:the|te|some)\s+)?(?:details?|detils|information|info)\s+(?:of|on|about)\s+/iu, "")
     |> String.replace(~r/^\s*(?:(?:no|actually)[,!]\s*)?i\s+(?:mean|meant)\s+/iu, "")
-    |> String.replace(~r/^\s*(?:(?:can|could|would)\s+you\s+)?(?:tell\s+me\s+about|what\s+do\s+you\s+(?:think|know)\s+about|what\s+are\s+your\s+thoughts\s+(?:on|about)|what\s+do\s+you\s+know\s+about)\s+/iu, "")
+    |> String.replace(~r/^\s*(?:(?:can|could|would)\s+you\s+)?(?:(?:what\s+)?(?:can|could|would)\s+you\s+(?:please\s+)?tell\s+me{1,3}\s+about|tell\s+me{1,3}\s+about|what\s+do\s+you\s+(?:think|know)\s+about|what\s+are\s+your\s+thoughts\s+(?:on|about)|what\s+do\s+you\s+know\s+about)\s+/iu, "")
     |> String.replace(~r/[?!.]+$/u, "")
+    |> String.replace(
+      ~r/\s+(?:as\s+of\s+(?:current(?:ly)?|now|today|this\s+(?:week|month|year))|currently|right\s+now)\s*$/iu,
+      ""
+    )
     |> nonempty()
   end
 

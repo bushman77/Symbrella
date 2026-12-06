@@ -39,16 +39,20 @@ defmodule Core.SemanticInput do
   @type token :: term()
   @type cell :: term()
 
-  # Version 4 adds independently audited post-ATL LIFG feedback.
-  @contract_v 4
+  # Version 13 adds bounded, optional action decision-lineage metadata.
+  # Version 14 adds :pos_tags, the shadow whole-sentence POS tagger output
+  # (P-036). No consumer reads it yet.
+  @contract_v 14
 
   @list_fields MapSet.new([
                  :tokens,
+                 :punctuation_tokens,
                  :phrase_candidates,
                  :active_cells,
                  :trace,
                  :fuzzy_corrections,
                  :fuzzy_aliases,
+                 :intent_evidence,
                  :token_cover,
                  :resolved_tokens,
                  :lifg_choices,
@@ -62,15 +66,29 @@ defmodule Core.SemanticInput do
                  :mwe_choices,
                  :lexical_constructions,
                  :episodic_candidates,
-                 :sentence_signatures
+                 :sentence_signatures,
+                 :construction_candidates,
+                 :pos_tags
                ])
 
   @map_fields MapSet.new([
                 :intent_bias,
+                :tokenization,
+                :fuzzy_text,
+                :reference_resolution,
                 :sense_candidates,
+                :candidate_pruning,
                 :sentence_competition,
                 :role_competition,
+                :lexical_focus,
+                :structural_competition,
+                :compositional_derivation,
+                :finite_past_locative_derivation,
+                :semantic_request_frame,
                 :sentence_meaning,
+                :provisional_interpretation,
+                :metalinguistic_source,
+                :metalinguistic_claim,
                 :lifg_feedback,
                 :perception,
                 :atl_slate,
@@ -83,18 +101,22 @@ defmodule Core.SemanticInput do
                 :evidence,
                 :episode,
                 :response_meta,
+                :speech_act_frame,
                 :symbolic_frame,
                 :context_frame,
                 :discourse_reference,
+                :discourse_context,
                 :wm_context,
                 :action_meta,
+                :decision_lineage,
                 :emotion,
                 :appraisal,
                 :mood,
                 :self_monitor,
                 :self_memory_recall,
                 :self_continuity,
-                :frame
+                :frame,
+                :integration_audit
               ])
 
   @atom_fields MapSet.new([
@@ -171,6 +193,9 @@ defmodule Core.SemanticInput do
   @type t :: %__MODULE__{
           # Core invariants
           sentence: String.t() | nil,
+          original_text: String.t() | nil,
+          punctuation_tokens: [token()],
+          tokenization: map() | nil,
           source: atom() | nil,
           tokens: [token()],
           phrase_candidates: [map()],
@@ -183,6 +208,8 @@ defmodule Core.SemanticInput do
           fuzzy_corrections: [map()] | nil,
           fuzzy_aliases: [atom()] | nil,
           fuzzy_confidence: number() | nil,
+          fuzzy_text: map() | nil,
+          intent_evidence: [map()] | nil,
 
           # Intent and context
           intent: atom() | nil,
@@ -195,6 +222,8 @@ defmodule Core.SemanticInput do
           topic_domain: atom() | nil,
           context_frame: map() | nil,
           discourse_reference: map() | nil,
+          reference_resolution: map() | nil,
+          discourse_context: map() | nil,
           wm_context: map() | nil,
           intent_bias: map(),
           token_cover: list() | nil,
@@ -202,9 +231,19 @@ defmodule Core.SemanticInput do
 
           # Grammatical evidence and sense candidates
           sentence_signatures: [sentence_signature()] | nil,
+          pos_tags: [map()] | nil,
           sentence_competition: map() | nil,
           role_competition: map() | nil,
+          lexical_focus: map() | nil,
+          structural_competition: map() | nil,
+          compositional_derivation: map() | nil,
+          finite_past_locative_derivation: map() | nil,
+          construction_candidates: [map()],
+          semantic_request_frame: map() | nil,
           sentence_meaning: map() | nil,
+          provisional_interpretation: map() | nil,
+          metalinguistic_source: map() | nil,
+          metalinguistic_claim: map() | nil,
           episodic_candidates: [map()],
           lifg_feedback: map() | nil,
           sense_candidates: %{
@@ -212,6 +251,7 @@ defmodule Core.SemanticInput do
           },
 
           # LIFG
+          candidate_pruning: map() | nil,
           lifg_opts: keyword() | nil,
           lifg_choices: list() | nil,
           semantic_choices: list() | nil,
@@ -231,10 +271,12 @@ defmodule Core.SemanticInput do
           response_text: String.t() | nil,
           response_tone: atom() | nil,
           response_meta: map() | nil,
+          speech_act_frame: map() | nil,
           symbolic_frame: map() | nil,
           selected_action: atom() | nil,
           action_candidates: list() | nil,
           action_meta: map() | nil,
+          decision_lineage: map() | nil,
           agency_decision: term() | nil,
           agency_commands: list() | nil,
           agency_command_results: list() | nil,
@@ -265,6 +307,9 @@ defmodule Core.SemanticInput do
         }
 
   defstruct sentence: nil,
+            original_text: nil,
+            punctuation_tokens: [],
+            tokenization: nil,
             source: nil,
             tokens: [],
             phrase_candidates: [],
@@ -275,6 +320,8 @@ defmodule Core.SemanticInput do
             fuzzy_corrections: [],
             fuzzy_aliases: [],
             fuzzy_confidence: 0.0,
+            fuzzy_text: nil,
+            intent_evidence: [],
             intent: nil,
             keyword: nil,
             confidence: nil,
@@ -285,17 +332,30 @@ defmodule Core.SemanticInput do
             topic_domain: nil,
             context_frame: nil,
             discourse_reference: nil,
+            reference_resolution: nil,
+            discourse_context: nil,
             wm_context: nil,
             intent_bias: %{},
             token_cover: nil,
             resolved_tokens: [],
             sentence_signatures: [],
+            pos_tags: [],
             sentence_competition: nil,
             role_competition: nil,
+            lexical_focus: nil,
+            structural_competition: nil,
+            compositional_derivation: nil,
+            finite_past_locative_derivation: nil,
+            construction_candidates: [],
+            semantic_request_frame: nil,
             sentence_meaning: nil,
+            provisional_interpretation: nil,
+            metalinguistic_source: nil,
+            metalinguistic_claim: nil,
             episodic_candidates: [],
             lifg_feedback: nil,
             sense_candidates: %{},
+            candidate_pruning: nil,
             lifg_opts: nil,
             lifg_choices: nil,
             semantic_choices: nil,
@@ -311,10 +371,12 @@ defmodule Core.SemanticInput do
             response_text: nil,
             response_tone: nil,
             response_meta: nil,
+            speech_act_frame: nil,
             symbolic_frame: nil,
             selected_action: nil,
             action_candidates: nil,
             action_meta: nil,
+            decision_lineage: nil,
             agency_decision: nil,
             agency_commands: nil,
             agency_command_results: nil,
@@ -335,7 +397,8 @@ defmodule Core.SemanticInput do
             frame: nil,
             frame_ts_ms: nil,
             frame_seq: nil,
-            frame_run_id: nil
+            frame_run_id: nil,
+            integration_audit: nil
 
   @doc """
   Version of the SemanticInput carrier contract.
@@ -577,6 +640,9 @@ defmodule Core.SemanticInput do
   # ------------------------------------------------------------------
 
   defp field_problem(:sentence, value),
+    do: string_or_nil_problem(value)
+
+  defp field_problem(:original_text, value),
     do: string_or_nil_problem(value)
 
   defp field_problem(:keyword, value),

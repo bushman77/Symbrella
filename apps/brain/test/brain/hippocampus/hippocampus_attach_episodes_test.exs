@@ -100,4 +100,27 @@ defmodule Brain.HippocampusAttachEpisodesTest do
     eps_high = episodes_from(si, min_jaccard: 0.5, limit: 5)
     refute Enum.any?(eps_high, &has_winner_lemma?(&1, "x"))
   end
+
+  test "surface shadow recovers an unknown term without changing legacy attachments" do
+    session = "surface-test"
+    slate = %{winners: [%{lemma: "pocket"}],
+              tokens: [%{norm: "veltrion"}, %{norm: "pocket"}]}
+    Hippocampus.encode(slate, %{session_id: session, sentence: "Veltrion in pocket",
+                               comprehension_outcome: :not_yet_interpreted})
+    Hippocampus.encode(slate, %{session_id: "other-session", sentence: "Veltrion in pocket"})
+
+    query = %{sentence: "Where is the Veltrion?", session_id: session,
+              tokens: [%{norm: "veltrion"}]}
+    baseline = Hippocampus.attach_episodes(query)
+    shadow = Hippocampus.attach_episodes(query, surface_shadow: true)
+
+    assert baseline.evidence.episodes == shadow.evidence.episodes
+    assert shadow.evidence.episodes == []
+    assert shadow.hippocampal_recall_shadow.status == :hit
+    assert shadow.hippocampal_recall_shadow.shadow_candidate_count == 1
+    assert shadow.hippocampal_recall_shadow.prior_uninterpreted_count == 1
+    assert shadow.hippocampal_recall_shadow.live_influence == :not_applied
+    refute inspect(shadow.hippocampal_recall_shadow) =~ "veltrion"
+  end
+
 end

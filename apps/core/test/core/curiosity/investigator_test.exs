@@ -111,6 +111,10 @@ defmodule Core.Curiosity.InvestigatorTest do
     capture!(a, b, [120_000, 100_000])
     issue = missing_issue!(a, c)
 
+    # The single persisted parent is a two-hop planning hint only.
+    assert Enum.any?(Core.Curiosity.UnresolvedIssues.reasoning_candidates(20,
+      acquire_evidence?: true), &(&1.issue_id == issue.id and &1.strategy == :two_hop))
+
     assert %{status: :unresolved, reason: :no_two_hop_cue,
              history_id: audit_id} =
       Investigator.investigate_issue(issue.id)
@@ -144,6 +148,10 @@ defmodule Core.Curiosity.InvestigatorTest do
     assert stored.resolution["parent_proof_ids"] == ids
     assert stored.resolution["reference_year"] == 2021
     assert stored.resolved_at != nil
+    assert :verified_two_hop ==
+      Brain.CuriosityLearning.classify(
+        hd(InvestigationHistory.for_issue(issue.id)), stored
+      )
 
     # No third source-backed comparison is fabricated by internal reasoning.
     assert {:ok, [^ab]} = ConsolidatedConclusions.for_subject(a)
@@ -166,6 +174,11 @@ defmodule Core.Curiosity.InvestigatorTest do
       AssociativeReasoning.propose([b, c])
     assert fp == direct.fingerprint
 
+    # A durable direct proof makes this a direct-check planning candidate,
+    # not an inferred two-hop result. The proof gate below is still mandatory.
+    assert Enum.any?(Core.Curiosity.UnresolvedIssues.reasoning_candidates(20),
+      &(&1.issue_id == issue.id and &1.strategy == :direct))
+
     assert %{status: :resolved, issue_id: id, reference_year: 2021,
              proof_id: proof_id, origin: :verified_direct_proof} =
       Investigator.investigate_issue(issue.id)
@@ -180,6 +193,10 @@ defmodule Core.Curiosity.InvestigatorTest do
     assert resolved.resolution["proof_fingerprint"] == direct.fingerprint
     refute Map.has_key?(resolved.resolution, "parent_proof_ids")
     assert resolved.resolved_at != nil
+    assert :verified_existing_direct ==
+      Brain.CuriosityLearning.classify(
+        hd(InvestigationHistory.for_issue(issue.id)), resolved
+      )
     refute Enum.any?(Core.Curiosity.UnresolvedIssues.reasoning_candidates(20),
       &(&1.issue_id == issue.id))
   end
@@ -257,6 +274,45 @@ defmodule Core.Curiosity.InvestigatorTest do
     assert %{kind: :two_hop_candidate} = AssociativeReasoning.propose([a, c])
     assert %{status: :unresolved, reason: :proof_not_authorized} =
       Investigator.investigate_issue(issue.id)
+    assert Db.get!(CognitiveIssue, issue.id).status == "open"
+  end
+
+  test "active SelfModel load gate defers real worker without an audit attempt", %{
+    a: a, b: b, c: c
+  } do
+    capture!(a, b, [120_000, 100_000])
+    issue = missing_issue!(a, c)
+    # Do not compete with older regression tests that reserve priority 1.0
+    # to select their own fixtures from a shared sandbox queue.
+    issue
+    |> CognitiveIssue.changeset(%{priority: 0.01})
+    |> Db.update!()
+
+    name = :curiosity_busy_gate_isolated_test
+    spec =
+      Supervisor.child_spec(
+        {Investigator, [
+          name: name, enabled?: true, self_model_policy?: true,
+          self_state: %{cognitive_load: 0.98, inhibition: 0.5},
+          interval_ms: 60_000
+        ]},
+        id: name
+      )
+
+    assert {:ok, worker} = Supervisor.start_child(Symbrella.Supervisor, spec)
+    on_exit(fn ->
+      _ = Supervisor.terminate_child(Symbrella.Supervisor, name)
+      _ = Supervisor.delete_child(Symbrella.Supervisor, name)
+    end)
+
+    owner = :persistent_term.get({:symbrella, :sandbox_owner})
+    :ok = Ecto.Adapters.SQL.Sandbox.allow(Db, owner, worker)
+
+    assert %{status: :deferred, reason: :self_model_overloaded} =
+      Investigator.run_now(name)
+
+    assert Investigator.snapshot(name).cooldown_count == 0
+    assert InvestigationHistory.for_issue(issue.id) == []
     assert Db.get!(CognitiveIssue, issue.id).status == "open"
   end
 

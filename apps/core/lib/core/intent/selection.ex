@@ -156,7 +156,8 @@ defmodule Core.Intent.Selection do
 
   ## Options
 
-  Currently unused; reserved for future tuning.
+  * `:fuzzy` — whether spelling hypotheses are allowed (default true).
+    Precomputed Phase 1 evidence is reused without reinterpreting the text.
 
   ## Examples
 
@@ -197,22 +198,29 @@ defmodule Core.Intent.Selection do
 
   """
   @spec select(si(), Keyword.t()) :: si()
-  def select(si, _opts \\ [])
+  def select(si, opts \\ [])
 
-  def select(%{sentence: _} = si, _opts) do
+  def select(%{sentence: _} = si, opts) when is_list(opts) do
     kw0 = extract_keyword(si)
-    fuzzy_opts = [protected_words: @self_names, obsolete_synonym?: false]
-    kw_fuzzy = interpret_keyword(kw0, fuzzy_opts)
-    kw = normalize_text(kw_fuzzy.text)
+    text0 = text_from_si(si, kw0)
 
-    text0 = text_from_si(si, kw)
-    text_fuzzy = Core.Text.Fuzzy.interpret(text0, fuzzy_opts)
+    # Core's Phase 1 has already produced the correction hypothesis.
+    # Standalone callers get one full-text interpretation; fuzzy: false
+    # bypasses spelling repair entirely. Never reinterpret a separate keyword.
+    text_fuzzy = intent_fuzzy(si, text0, opts)
     text = normalize_text(text_fuzzy.text)
+    kw =
+      if normalize_text(kw0) == normalize_text(text0) do
+        text
+      else
+        corrected_keyword(kw0, text_fuzzy)
+      end
+
     primary = primary_utterance(text)
     kw = primary_keyword(kw, primary)
 
     {intent, conf, evidence0} = infer_intent(kw, text, primary, Map.get(si, :tokens, []))
-    fuzzy_evidence = fuzzy_evidence([kw_fuzzy, text_fuzzy])
+    fuzzy_evidence = fuzzy_evidence([text_fuzzy])
     opener_evidence = opener_evidence(primary)
     evidence = evidence0 ++ fuzzy_evidence ++ opener_evidence
 
@@ -238,23 +246,55 @@ defmodule Core.Intent.Selection do
 
   def select(si, _opts), do: si
 
-  defp interpret_keyword(kw, opts) when is_binary(kw) do
-    if String.contains?(kw, ".") do
-      %{
-        original: kw,
-        normalized: kw,
-        text: kw,
-        corrections: [],
-        aliases: [],
-        confidence: 0.0,
-        evidence: []
-      }
+  defp intent_fuzzy(si, text, opts) when is_list(opts) do
+    if Keyword.get(opts, :fuzzy, true) == false do
+      %{original: text, normalized: text, text: text,
+        corrections: [], aliases: [], confidence: 0.0, evidence: []}
     else
-      Core.Text.Fuzzy.interpret(kw, opts)
+      intent_fuzzy_from_source(si, text)
     end
   end
 
-  defp interpret_keyword(kw, opts), do: Core.Text.Fuzzy.interpret(kw, opts)
+  defp intent_fuzzy_from_source(%{sentence: source, fuzzy_text: %{original: source_text, text: text} = hypothesis}, original)
+       when is_binary(source) and is_binary(source_text) and is_binary(text) do
+    if source == source_text do
+      hypothesis
+    else
+      interpret_source_for_intent(original)
+    end
+  end
+
+  defp intent_fuzzy_from_source(_si, original),
+    do: interpret_source_for_intent(original)
+
+  defp interpret_source_for_intent(original) do
+    Core.Text.Fuzzy.interpret(original,
+      protected_words: @self_names, obsolete_synonym?: false
+    )
+  end
+
+  # Project only Phase 1's independently recorded word corrections onto the
+  # intent cue. The original tokens and source text remain untouched, and no
+  # second fuzzy interpretation is performed.
+  defp corrected_keyword(keyword, %{corrections: corrections}) when is_list(corrections) do
+    replacements =
+      corrections
+      |> Enum.reduce(%{}, fn
+        %{original: original, replacement: replacement}, acc
+        when is_binary(original) and is_binary(replacement) ->
+          Map.put(acc, String.downcase(original), replacement)
+
+        _, acc ->
+          acc
+      end)
+
+    Regex.replace(~r/[\p{L}\p{N}']+/u, keyword, fn term ->
+      Map.get(replacements, String.downcase(term), term)
+    end)
+    |> normalize_text()
+  end
+
+  defp corrected_keyword(keyword, _), do: normalize_text(keyword)
 
   defp primary_keyword(kw, %{opener_intent: :greet, text: primary_text})
        when is_binary(primary_text) and primary_text != "" do
@@ -298,8 +338,6 @@ defmodule Core.Intent.Selection do
     |> maybe_put_context_frame(text)
   end
 
-  defp put_topic_metadata(si, _text), do: si
-
   defp maybe_put_context_frame(si, text) do
     maybe_put(
       si,
@@ -319,14 +357,9 @@ defmodule Core.Intent.Selection do
   defp maybe_put_fuzzy_text(si, %{corrections: [], aliases: []}), do: si
 
   defp maybe_put_fuzzy_text(si, fuzzy) do
-    Map.put(si, :fuzzy_text, %{
-      original: fuzzy.original,
-      normalized: fuzzy.normalized,
-      text: fuzzy.text,
-      confidence: fuzzy.confidence,
-      corrections: fuzzy.corrections,
-      aliases: fuzzy.aliases
-    })
+    # Reuse the complete Phase 1 hypothesis, including its evidence/provenance,
+    # rather than silently reconstructing a smaller competing representation.
+    Map.put(si, :fuzzy_text, fuzzy)
   end
 
   defp fuzzy_evidence(fuzzy_results) do
@@ -1200,7 +1233,7 @@ defmodule Core.Intent.Selection do
 
   defp score_define(s) do
     cond do
-      Regex.match?(~r/^\s*(define|what(?:'s| is) the meaning of|what does .+ mean)\b/i, s) -> 0.94
+      Regex.match?(~r/^\s*(?:(?:please\s+)?define|what(?:'s| is) the meaning of|what does .+ mean)\b/i, s) -> 0.94
       Regex.match?(~r/^\s*what\s+is\s+\w+/i, s) -> 0.62
       true -> 0.0
     end

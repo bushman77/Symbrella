@@ -24,6 +24,10 @@ defmodule Core.Brain.ActionSelection do
         |> Brain.ActionSelector.select(opts)
         |> normalize_result()
 
+      # The original selection is authoritative. Shadow evaluation is read-only
+      # and cannot replace this result, its commands, or its permission gates.
+      shadow = maybe_shadow_compare(ctx, result, opts)
+
       selected = Map.get(result, :selected)
       candidates = Map.get(result, :candidates, [])
       confidence = Map.get(result, :confidence, 0.0)
@@ -34,7 +38,24 @@ defmodule Core.Brain.ActionSelection do
       si
       |> Map.put(:selected_action, selected)
       |> Map.put(:action_candidates, candidates)
-      |> Map.put(:action_meta, result)
+      |> Map.put(:action_meta, Map.put(result, :prefrontal_shadow, shadow))
+      |> Map.put(:decision_lineage, %{
+        v: 1,
+        initial_action: selected,
+        final_action: selected,
+        initial_safety_gate: Map.get(result, :safety_gate),
+        final_safety_gate: Map.get(result, :safety_gate),
+        initial_decision_trace_id: decision.trace_id,
+        final_decision_trace_id: decision.trace_id,
+        shadow_action: Map.get(shadow, :shadow_selected),
+        shadow_status: Map.get(shadow, :status),
+        shadow_applied_keys: Map.get(shadow, :applied_keys, []),
+        initial_command_statuses: command_statuses(command_results),
+        final_command_statuses: command_statuses(command_results),
+        reconciliation: :pending,
+        reason: :awaiting_response_plan,
+        delivery_status: :not_observed
+      })
       |> Map.put(:agency_decision, decision)
       |> Map.put(:agency_commands, commands)
       |> Map.put(:agency_command_results, command_results)
@@ -51,7 +72,12 @@ defmodule Core.Brain.ActionSelection do
           risk: decision.risk,
           permission: decision.permission,
           commands: summarize_commands(commands),
-          command_results: summarize_command_results(command_results)
+          command_results: summarize_command_results(command_results),
+          prefrontal_shadow:
+            Map.take(shadow, [
+              :status, :reason, :live_selected, :shadow_selected, :changed?,
+              :applied_keys, :unused_keys, :applied_sources
+            ])
         }
       )
     else
@@ -60,6 +86,51 @@ defmodule Core.Brain.ActionSelection do
   end
 
   def attach(si, _opts), do: si
+
+  defp maybe_shadow_compare(ctx, live, opts) do
+    if Keyword.get(opts, :prefrontal_shadow?, true) do
+      comparison = Brain.ActionSelector.shadow_compare(ctx, live)
+      prefrontal = Map.get(ctx, :prefrontal) || %{}
+      provenance = Map.get(prefrontal, :provenance) || %{}
+
+      applied_sources =
+        for key <- Map.get(comparison, :applied_keys, []) do
+          %{key: key, planner: Map.get(provenance, key)}
+        end
+
+      Map.put(comparison, :applied_sources, applied_sources)
+    else
+      %{
+        status: :disabled,
+        reason: :opted_out,
+        live_selected: Map.get(live, :selected),
+        shadow_selected: Map.get(live, :selected),
+        changed?: false,
+        applied_keys: [],
+        unused_keys: [],
+        applied_sources: [],
+        adjustments: []
+      }
+    end
+  rescue
+    _ -> shadow_failure(live)
+  catch
+    _, _ -> shadow_failure(live)
+  end
+
+  defp shadow_failure(live) do
+    %{
+      status: :failed,
+      reason: :shadow_exception,
+      live_selected: Map.get(live, :selected),
+      shadow_selected: Map.get(live, :selected),
+      changed?: false,
+      applied_keys: [],
+      unused_keys: [],
+      applied_sources: [],
+      adjustments: []
+    }
+  end
 
   defp context_from_si(%{} = si) do
     %{
@@ -129,6 +200,19 @@ defmodule Core.Brain.ActionSelection do
   end
 
   defp summarize_commands(_), do: []
+
+  # Only bounded command receipt statuses cross into decision lineage.
+  # A receipt records execution or deferral, not proof of intended success.
+  defp command_statuses(results) when is_list(results) do
+    results
+    |> Enum.take(12)
+    |> Enum.map(fn
+      %{status: status} when is_atom(status) -> status
+      _ -> :unknown
+    end)
+  end
+
+  defp command_statuses(_), do: []
 
   defp summarize_command_results(results) when is_list(results) do
     Enum.map(results, fn

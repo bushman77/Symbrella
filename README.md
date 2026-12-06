@@ -32,6 +32,68 @@ mix phx.server
 
 Open `http://localhost:4000`.
 
+## Local llama.cpp model path (`~/.env`)
+
+The local GGUF model path is **not** committed in `config/llm.exs`.
+Create or edit the current user's `~/.env` file, for example:
+
+```bash
+cat >> "$HOME/.env" <<'EOF'
+LLAMA_MODEL_PATH=~/models/mythomax-l2-13b.Q4_K_M.gguf
+EOF
+chmod 600 "$HOME/.env"
+```
+
+Replace the sample filename with the GGUF actually installed on that
+machine. This file is in the user's home directory, outside the repository,
+and is never committed to Git. `config/llm.exs` reads only the
+`LLAMA_MODEL_PATH` assignment automatically when Mix starts; there is no
+need to `source ~/.env`. The last assignment in the file wins, and an
+explicit exported `LLAMA_MODEL_PATH` takes precedence. Quoted and unquoted
+paths are supported, including `~/models/...`.
+
+Restart `iex -S mix phx.server` after changing the path. If no path is
+configured, Symbrella will report a missing model path rather than silently
+using a developer-specific default.
+
+For per-machine performance tuning (GPU layers, context, thread counts), add
+the optional `config/llm.local.exs` file. The file is **Git-ignored** and is
+imported after the shared config. For example:
+
+```elixir
+import Config
+
+config :llm, Llm,
+  n_gpu_layers: 18,
+  ctx: 4096,
+  threads: 6
+
+config :llm, :runner,
+  ctx: 4096,
+  threads: 6
+```
+
+Keep the model path in `~/.env` and performance overrides in
+`config/llm.local.exs`. Avoid editing tracked `config/llm.exs` for local
+settings; then subsequent `git pull --ff-only origin development` commands
+won't conflict with your machine-specific configuration.
+
+**One-time migration if you already edited the tracked `config/llm.exs`:**
+transfer your settings to the ignored file first, and inspect
+`git status --short`. When you've saved everything you need from that file:
+
+```bash
+cd ~/Symbrella
+cp config/llm.exs "$HOME/llm.exs.pre-env-backup"
+git restore -- config/llm.exs
+git pull --ff-only origin development
+```
+
+The backup preserves your previous settings. Do not run `git restore` on
+other files with uncommitted work. If the file was already committed to a
+local branch, this one-time approach will not resolve diverged history;
+inspect the branch and its commits before integrating it.
+
 For first-time asset-tool installation:
 
 ```bash
@@ -40,6 +102,46 @@ mix tailwind.install --if-missing
 mix esbuild.install --if-missing
 cd ../..
 ```
+
+## DroidCam camera input (development)
+
+Symbrella can capture JPEG frames from a phone running DroidCam's HTTP/MJPEG
+stream without a V4L2 device. Use an address reachable from the laptop; keep
+the phone and laptop on a trusted network.
+
+```bash
+export SYMBRELLA_CAMERA_URL="http://PHONE_IP:4747/video"
+mix phx.server
+```
+
+Replace `PHONE_IP` with DroidCam's current camera address. To keep the
+connection across terminal restarts without exporting a variable, write that
+URL once to the existing private umbrella-root directory:
+
+```bash
+echo 'http://PHONE_IP:4747/video' > priv/droidcam_url
+iex -S mix phx.server
+```
+
+An explicitly set `SYMBRELLA_CAMERA_URL` overrides the file. Never commit the
+phone's address; `priv/` is Git-ignored. With neither setting, the camera and
+observation bridge remain off, while `Brain.Visual.Cortex` stays supervised
+and reports no features yet. Captures go to the existing umbrella-root
+`priv/latest.jpg`; the sensor produces
+frame metadata and basic observation events. `Brain.Visual.Cortex` then samples
+an 8×8 grayscale pixel grid from each JPEG using FFmpeg, deriving actual
+brightness, four quadrant brightness values, and frame-to-frame change.
+These are **low-level pixel features, not object recognition**. The former
+`Brain.Visual.DebugDecoder` is not started automatically, and raw images do
+not emit curiosity proposals. There are no image-based claims or automatic
+hippocampal memories at this stage.
+
+In IEx, inspect `Brain.Visual.Cortex.status()` and
+`Brain.Visual.Cortex.latest()` to see real pixel measurements.
+
+In an IEx-connected runtime, check `Brain.Camera.status()`,
+`Brain.Camera.latest()` and `Brain.Camera.ObservationBridge.latest()`.
+Do not put a phone's private IP in `config/dev.exs`.
 
 ## Mix Command Reference
 
@@ -63,16 +165,23 @@ directly.
 
 ### Database and Wiktextract dictionary
 
+Generated data belongs in the **existing umbrella-root `priv/`**, which is
+ignored by Git. The dictionary uses `priv/english.jsonl` and the raw
+Wiktextract download uses `priv/raw-wiktextract-data.jsonl.gz`.
+Training archives, checkpoints, synaptic receipts, and diagnostic captures
+also use root `priv/` by default. No separate data directory is required.
+Intentional test fixtures under `apps/*/priv/` remain source-controlled.
+
 | Command | Purpose |
 | --- | --- |
 | `mix db.setup` | Create/migrate the configured DB and clear the negative cache. |
 | `mix db.migrate` | Apply pending database migrations. |
 | `mix db.rollback` | Roll back a database migration. |
 | `mix db.migrations` | Display migration status. |
-| `mix db.dictionary --extract-only` | Prepare `apps/db/priv/english.jsonl` without importing. |
+| `mix db.dictionary --extract-only` | Prepare `priv/english.jsonl` without importing. |
 | `mix db.dictionary --import-only --no-migrate` | Upsert the existing English corpus without re-extracting or migrating. |
 | `mix db.dictionary` | Ensure the corpus exists, run migrations, and import it. |
-| `mix db.dictionary.audit` | **Read-only** full-source fidelity audit; writes a JSON report under `tmp/`. |
+| `mix db.dictionary.audit` | **Read-only** full-source fidelity audit; writes a JSON report under `priv/`. |
 | `mix db.dictionary.audit --limit-lines 10000` | Audit a 10,000-line sample; does not certify the full corpus. |
 | `mix db.reset` / `mix dbreset` | **DESTRUCTIVE:** drop and recreate the configured database. |
 | `mix db.rebuild` / `mix dbrebuild` | **DESTRUCTIVE:** reset the database and reimport the dictionary. |

@@ -3,6 +3,229 @@ defmodule Core.Response.ReflectionLoopTest do
 
   alias Core.Response.ReflectionLoop
 
+  test "public popularity questions require evidence, not fabricated polls or refusal" do
+    question = "can you tell me about Donald Trumps popularity and why it is changing"
+    context = %{user_text: question, features: %{intent: :ask, conf: 0.95}}
+
+    for draft <- [
+          "His approval rating is 56% today because of the economy.",
+          "I'm sorry, but I don't have access to information on individual politicians' popularity beyond news reports and polls."
+        ] do
+      assert ReflectionLoop.needed?(context, draft)
+      {:ok, safe, review} = ReflectionLoop.review(question, draft, context)
+      assert review.status == :repair
+      assert :public_polling_evidence_boundary in review.issues
+      assert safe =~ "don't have verified dated polling results"
+      refute safe =~ "56%"
+      refute safe =~ "don't have access to information on individual politicians"
+      refute safe =~ "I searched"
+    end
+
+    unrelated = %{context | user_text: "Tell me about Elixir programming"}
+    {:ok, _, control} =
+      ReflectionLoop.review("Tell me about Elixir programming",
+        "Elixir runs on BEAM and supports pattern matching.", unrelated)
+
+    refute :public_polling_evidence_boundary in control.issues
+  end
+
+  test "public poll headlines are attributed but not treated as poll measurements" do
+    question = "Why is Donald Trump's approval rating changing?"
+
+    context = %{
+      user_text: question,
+      features: %{intent: :ask, conf: 0.95},
+      web_evidence: %{
+        relation: :current_events,
+        request_type: :current_events,
+        routing_trigger: :public_polling_question,
+        status: :retrieved,
+        resolution: :headlines_available,
+        sources: [%{
+          publisher: "Example Poll Wire",
+          title: "A new presidential approval survey is released",
+          published_at: "2026-10-23T12:00:00Z",
+          url: "https://news.google.com/rss/articles/approval-poll-example"
+        }]
+      }
+    }
+
+    {:ok, answer, review} =
+      ReflectionLoop.review(question, "His rating rose to 90% this week.", context)
+
+    assert review.status == :repair
+    assert :public_polling_evidence_boundary in review.issues
+    assert answer =~ "Example Poll Wire"
+    assert answer =~ "2026-10-23"
+    assert answer =~ "https://news.google.com/rss/articles/approval-poll-example"
+    assert answer =~ "Headlines alone cannot establish"
+    refute answer =~ "90%"
+  end
+
+  test "a same-session news follow-up without retrieval cannot invent negotiations" do
+    question = "What about peace negotiations?"
+    context = %{
+      user_text: question,
+      # Isolate the news-evidence boundary from generic low-confidence /
+      # unknown-intent clarification in the unrelated control case.
+      features: %{intent: :ask, conf: 0.95},
+      wm_context: %{
+        topic: "the Ukraine - Russia war",
+        subtopic: "peace negotiations",
+        current_events?: true,
+        focus_transition: :sustain,
+        verification: :conversation_context_only
+      }
+    }
+
+    unsupported =
+      "There are no current negotiations, and Russia has accepted a 20-year settlement."
+
+    assert ReflectionLoop.needed?(context, unsupported)
+
+    {:ok, safe, reflection} = ReflectionLoop.review(question, unsupported, context)
+
+    assert reflection.status == :repair
+    assert :wm_news_followup_evidence_boundary in reflection.issues
+    assert safe =~ "peace negotiations"
+    assert safe =~ "don't have verified dated reporting"
+    refute safe =~ "There are no current negotiations"
+    refute safe =~ "20-year settlement"
+    refute safe =~ "I searched"
+
+    unrelated_context = %{context | wm_context: %{context.wm_context |
+      current_events?: false, focus_transition: :shift}}
+
+    {:ok, same_text, unrelated} =
+      ReflectionLoop.review(question, unsupported, unrelated_context)
+
+    refute :wm_news_followup_evidence_boundary in unrelated.issues
+    assert same_text == unsupported
+  end
+
+  test "scoped negotiation news follow-up cannot publish unsupported model claims" do
+    url = "https://news.google.com/rss/articles/bounded-diplomacy-1"
+    current = DateTime.to_iso8601(DateTime.utc_now())
+
+    context = %{
+      wm_context: %{topic: "the Ukraine - Russia war",
+        subtopic: "peace negotiations", current_events?: true},
+      web_evidence: %{
+        relation: :current_events,
+        request_type: :current_events,
+        routing_trigger: :wm_topic_followup,
+        status: :retrieved,
+        resolution: :headlines_available,
+        sources: [%{
+          provider: :news_rss, publisher: "Example Wire",
+          published_at: current,
+          title: "Officials call for further talks", url: url
+        }]
+      }
+    }
+
+    invented = "A 20-year neutrality deal was agreed in Istanbul."
+    {:ok, safe, reflection} =
+      ReflectionLoop.review("Tell me more about those negotiations.", invented, context)
+
+    assert reflection.status == :repair
+    assert :wm_news_followup_evidence_boundary in reflection.issues
+    assert safe =~ "Example Wire"
+    assert safe =~ "Officials call for further talks"
+    assert safe =~ url
+    refute safe =~ "20-year neutrality deal"
+
+    missing = %{context | web_evidence:
+      %{relation: :current_events, request_type: :current_events,
+        routing_trigger: :wm_topic_followup, status: :not_found,
+        resolution: :exhausted, sources: [], query: "Ukraine Russia peace negotiations"}}
+
+    {:ok, limitation, missing_reflection} =
+      ReflectionLoop.review("What about peace negotiations?", invented, missing)
+
+    assert missing_reflection.status == :repair
+    assert limitation =~ "no qualifying headlines"
+    refute limitation =~ "20-year neutrality deal"
+  end
+
+  test "rejects a news retry prompt echo even if its source metadata matches" do
+    day = Date.to_iso8601(Date.utc_today())
+    url = "https://news.google.com/rss/articles/known-report-1"
+    headline = "Diplomats discuss Strait of Hormuz proposal"
+
+    context = %{
+      features: %{intent: :ask, conf: 0.9},
+      web_evidence: %{
+        relation: :current_events,
+        status: :retrieved,
+        resolution: :headlines_available,
+        sources: [
+          %{
+            provider: :news_rss,
+            publisher: "Example Wire",
+            title: headline,
+            published_at: DateTime.to_iso8601(DateTime.utc_now()),
+            url: url
+          }
+        ]
+      }
+    }
+
+    question = "What are your thoughts on the US Iran war currently happening?"
+
+    draft =
+      "ORIGINAL QUESTION: #{question} FAILED CHECKS: news_evidence_not_cited " <>
+        "[1] PUBLISHER: Example Wire; DATE: #{day}; HEADLINE: #{headline}; " <>
+        "LINK: #{url} My assessment: de-escalation is important."
+
+    {:ok, answer, reflection} = ReflectionLoop.review(question, draft, context)
+
+    assert reflection.status == :repair
+    assert :revision_prompt_echo in reflection.issues
+    assert answer =~ "Recent dated headlines"
+    assert answer =~ "Example Wire"
+    assert answer =~ url
+    refute answer =~ "ORIGINAL QUESTION:"
+    refute answer =~ "FAILED CHECKS:"
+  end
+
+  test "ordinary attributed news assessment is not misclassified as a retry prompt echo" do
+    day = Date.to_iso8601(Date.utc_today())
+    url = "https://news.google.com/rss/articles/known-report-1"
+    headline = "Diplomats discuss Strait of Hormuz proposal"
+
+    context = %{
+      features: %{intent: :ask, conf: 0.9},
+      web_evidence: %{
+        relation: :current_events,
+        status: :retrieved,
+        resolution: :headlines_available,
+        sources: [
+          %{
+            provider: :news_rss,
+            publisher: "Example Wire",
+            title: headline,
+            published_at: DateTime.to_iso8601(DateTime.utc_now()),
+            url: url
+          }
+        ]
+      }
+    }
+
+    answer =
+      "Example Wire reported on #{day}: #{headline}. Source: #{url} " <>
+        "My assessment: this headline alone cannot establish whether diplomacy will work."
+
+    assert {:ok, ^answer, reflection} =
+             ReflectionLoop.review(
+               "What are your thoughts on the US Iran war currently happening?",
+               answer,
+               context
+             )
+    refute :revision_prompt_echo in reflection.issues
+    assert reflection.status == :accept
+  end
+
   test "generic no-access claims do not replace an evidence-specific population limitation" do
     question =
       "Does that mean Vancouver still has the larger population in 2026? What can you actually verify?"
@@ -398,5 +621,28 @@ defmodule Core.Response.ReflectionLoopTest do
     assert meta.status in [:accept, :clarify, :repair, :reject]
 
     Core.Telemetry.detach(handler_id)
+  end
+  test "repairs false as-of-now year in present-year follow-up" do
+    year = Date.utc_today().year
+    previous_year = year - 4
+    question = "how about in #{year}?"
+    draft = "As of now (early #{previous_year}), I cannot predict #{year}."
+
+    {:ok, repaired, review} =
+      Core.Response.ReflectionLoop.review(question, draft,
+        %{wm_context: %{topic: "the Russia-Ukraine war", verification: :conversation_context_only}})
+
+    assert review.status == :repair
+    assert :stale_calendar_claim in review.issues
+    assert repaired =~ "current year is #{year}"
+    refute repaired =~ "early #{previous_year}"
+  end
+
+  test "historical dates are not mistaken for present-date hallucinations" do
+    year = Date.utc_today().year
+    {:ok, _reply, review} =
+      Core.Response.ReflectionLoop.review("What happened in #{year}?",
+        "The full-scale invasion started in February 2022.", %{})
+    refute :stale_calendar_claim in review.issues
   end
 end

@@ -56,11 +56,17 @@ config :core, :semantic_associative_recall_enabled?, curiosity_enabled?
 # providers (no Qwen calls or unsolicited chat). First tick after 60 seconds
 # in development, then at most one eligible issue per minute; an unresolved
 # issue enters a one-hour retry cooldown. Production remains opt-in.
+# Activate learned Curiosity selection in development; production and tests
+# remain shadow/inert by default. Set self_model_policy?: false for shadow.
+# The proof, source and persistence gates remain authoritative.
 config :core, Core.Curiosity.Investigator,
   enabled?: curiosity_enabled?,
   acquire_evidence?: curiosity_enabled?,
+  self_model_policy?: curiosity_enabled?,
   interval_ms: if(curiosity_enabled?, do: 60_000, else: 300_000),
   retry_ms: 3_600_000
+
+config :core, :response_prompt_profile, :mythomax
 
 config :core, :log_prompt_budget?, false
 
@@ -77,7 +83,7 @@ config :core, :llm_synthesis,
   history_mode: :full,
   selective_recent_pairs: 2,
   max_item_chars: 900,
-  max_input_estimated_tokens: 5_200,
+  max_input_estimated_tokens: 2_800,
   max_system_chars: 4_000,
   max_user_chars: 1_500,
   degraded_acc_conflict_min: 0.5
@@ -96,7 +102,7 @@ config :core, :web_retrieval,
 # Change enabled?: false here to pause recording; no CLI env flag is needed.
 config :core, Core.TrainingArchive,
   enabled?: config_env() == :dev,
-  dir: "tmp/training"
+  dir: "priv"
 
 # Admit bounded, session-scoped comprehension frames to working memory after
 # semantic interpretation. Disabled in tests unless explicitly opted in;
@@ -110,6 +116,13 @@ config :core, Core.Brain.WM.Comprehension,
 # Off in tests unless individually opted in; enabled on development startup.
 config :core, Core.Brain.WM.VerifiedSemantics,
   enabled?: config_env() == :dev
+
+# A conservative clarification opportunity after an uncertain user statement.
+# The prompt is separate from the existing answer and never interrupts news
+# or factual questions. Receipts are BEAM-local until durable storage is added.
+config :core, Core.Curiosity.ClarificationLoop,
+  enabled?: config_env() == :dev,
+  auto_ask?: config_env() == :dev
 
 config :core, Core.Curiosity.Bridge,
   threshold: 0.60,
@@ -130,10 +143,14 @@ config :core, Core.Curiosity.EpisodeProbe,
 # ────────────── Durable experience-backed synaptic shadow ──────────────
 # Private, local receipts + review decisions survive BEAM restarts in dev.
 # Never feeds LIFG, neuron firing, or authoritative memory; isolated in tests.
-# tmp/ is git-ignored. Back up BOTH receipts.json and secret.key together.
+# Umbrella-root priv/ is git-ignored. Back up BOTH receipts.json and secret.key together.
 config :brain, Brain.Synapses.Shadow,
   durable?: config_env() == :dev,
-  dir: "tmp/synapses"
+  dir: "priv"
+
+# Opt-in live synaptic sense feedback. Keep false until independently labeled
+# held-out comparisons show no regressions. Per-turn opt-in is ALSO required.
+config :core, :synaptic_feedback_live_enabled?, false
 
 # ─────────────────────────── Brain ────────────────────────────────
 import_config "brain/brain.exs"

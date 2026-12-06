@@ -28,13 +28,21 @@ defmodule Core.Syntax.SentenceCompetition do
       |> Enum.filter(&complete_topic_question?/1)
       |> Enum.take(8)
 
+    finite_pp =
+      case Core.Syntax.Signatures.finite_pp_clause(si) do
+        %{} = frame ->
+          if frame in List.wrap(Map.get(si, :sentence_signatures)) and
+               supported_finite_roles?(si, frame), do: frame
+        _ -> nil
+      end
+
     assessments =
       si
       |> Map.get(:mwe_lexicon, [])
       |> List.wrap()
       |> Enum.take(@max_phrases)
       |> Enum.flat_map(fn unit ->
-        case assess(si, unit, frames) do
+        case assess_finite_pp(unit, finite_pp) || assess(si, unit, frames) do
           nil -> []
           finding -> [finding]
         end
@@ -48,7 +56,7 @@ defmodule Core.Syntax.SentenceCompetition do
 
     state = %{
       version: 1,
-      competing_frames: length(frames),
+      competing_frames: length(frames) + if(is_map(finite_pp), do: 1, else: 0),
       comparisons: assessments,
       rejected_spans: rejected_spans
     }
@@ -74,6 +82,48 @@ defmodule Core.Syntax.SentenceCompetition do
   end
 
   def reject_phrase?(_si, _span), do: false
+
+  defp supported_finite_roles?(si, %{span: span, roles: %{subject_head: subject, predicate: predicate}}) do
+    case Map.get(si, :role_competition) do
+      %{source: :core_syntax_and_attested_dictionary_pos, roles: roles} when is_map(roles) ->
+        match?(%{status: :supported, pos: "noun", role: :subject_head,
+          basis: :complete_finite_pp_clause, span: ^span}, Map.get(roles, subject)) and
+          match?(%{status: :supported, pos: "verb", role: :predicate,
+            basis: :complete_finite_pp_clause, span: ^span}, Map.get(roles, predicate))
+      _ -> false
+    end
+  end
+
+  defp supported_finite_roles?(_, _), do: false
+
+  # A noun-only dictionary unit cannot supply a finite predicate. A complete
+  # competing clause must have independently witnessed that predicate AND
+  # its separate subject. Only this precise conflict blocks promotion;
+  # mixed/verb MWEs and noun units inside a single role remain eligible.
+  defp assess_finite_pp(
+         %{source: :db_lexicon, span: {first, last}, phrase: phrase, senses: senses},
+         %{id: :finite_pp_clause, span: span,
+           roles: %{subject_head: subject, predicate: predicate}} = frame)
+       when is_integer(first) and is_integer(last) and is_list(senses) and
+            is_binary(phrase) and length(senses) in 1..@max_senses do
+    if first <= subject and subject < predicate and predicate <= last and
+         first >= elem(span, 0) and last <= elem(span, 1) and
+         Enum.all?(senses, fn
+           %{id: id, pos: "noun"} when is_binary(id) ->
+             String.starts_with?(id, phrase <> "|noun|")
+           _ -> false
+         end) do
+      %{span: {first, last}, phrase: phrase, frame_id: frame.id, frame_span: span,
+        dictionary_sense_ids: Enum.map(senses, & &1.id),
+        crossed_roles: [:subject_head, :predicate], role_boundary_conflict?: true,
+        winner: :compositional_clause, reason: :noun_mwe_erases_finite_predicate,
+        structural_evidence: frame.evidence, factual_authority?: false}
+    else
+      nil
+    end
+  end
+
+  defp assess_finite_pp(_, _), do: nil
 
   defp assess(si, %{span: {first, last}} = unit, frames)
        when is_integer(first) and is_integer(last) and first >= 0 and last >= first do

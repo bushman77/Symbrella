@@ -5,9 +5,11 @@ defmodule Core.Response.LlmPrompt do
   alias Core.Response.AffectPolicy
   alias Core.Response.BehavioralState
   alias Core.Response.LlmPrompt.Compact
+  alias Core.Response.LlmPrompt.MythoMax
   alias Core.Response.LlmPrompt.WorkingMemory
   alias Core.Response.Personality
   alias Core.Response.ResponseFrame
+  alias Core.Response.RequestStructure
   alias Core.Response.GreetingTurn
   alias Core.Response.Topics
 
@@ -19,6 +21,7 @@ defmodule Core.Response.LlmPrompt do
     wm_items = map_get(context, :wm_items, [])
     comprehension = map_get(context, :comprehension)
     symbolic_frame = map_get(context, :symbolic_frame)
+    request_structure = map_get(context, :request_structure)
 
     features =
       features
@@ -26,6 +29,8 @@ defmodule Core.Response.LlmPrompt do
       |> put_if_present(:runtime_state, map_get(context, :runtime_state))
       |> put_if_present(:comprehension, comprehension)
       |> put_if_present(:symbolic_frame, symbolic_frame)
+      |> put_if_present(:request_structure, request_structure)
+      |> put_if_present(:wm_context, map_get(context, :wm_context))
       |> put_if_present(:web_evidence, map_get(context, :web_evidence))
       |> put_if_present(:response_frame, map_get(context, :response_frame))
       |> put_if_present(:episodic_recall, map_get(context, :episodic_recall))
@@ -69,12 +74,40 @@ defmodule Core.Response.LlmPrompt do
     response_profile = Personality.profile(personality)
     affect = Affect.simulate(personality, runtime_state || %{}, comprehension || %{}, features)
 
+    if Application.get_env(:core, :response_prompt_profile, :default) == :mythomax do
+      MythoMax.build(%{
+        features: features,
+        decision: decision,
+        personality: personality,
+        affect: affect,
+        behavioral_state: behavioral_state,
+        source_material:
+          [
+            news_priority_shaping(map_get(features, :web_evidence)),
+            reference_priority_shaping(map_get(features, :web_evidence)),
+            ResponseFrame.prompt(map_get(features, :response_frame)),
+            "Current UTC date: #{Date.utc_today()}. Treat this as the present date.",
+            conversation_focus_shaping(map_get(features, :wm_context)),
+            web_evidence_shaping(map_get(features, :web_evidence)),
+            verified_population_priority(features),
+            comprehension_shaping(comprehension),
+            verified_device_command_shaping(features, comprehension, guardrail?),
+            Core.Response.ProjectedExpression.prompt(map_get(features, :projected_expression)),
+            RequestStructure.prompt(map_get(features, :request_structure)),
+            episodic_recall_shaping(map_get(features, :episodic_recall))
+          ]
+          |> Enum.reject(&blank?/1)
+          |> Enum.join("\n")
+      })
+    else
     [
       # ── Identity ──
       "You are Symbrella.",
       news_priority_shaping(map_get(features, :web_evidence)),
       reference_priority_shaping(map_get(features, :web_evidence)),
       ResponseFrame.prompt(map_get(features, :response_frame)),
+      "Current UTC date: #{Date.utc_today()}. Treat this as the present date.",
+      conversation_focus_shaping(map_get(features, :wm_context)),
       "You are Symbrella, a brain-inspired conversational companion running locally on the user's machine. Participate in ongoing dialogue rather than treating each turn as a separate help-desk question.",
       "Symbrella is your assistant identity, never the user's name. If the user asks for their name, use explicit user-name memory only; if none is visible, say you do not know yet.",
       "Grounded definition: Symbrella is this local Phoenix umbrella app and brain-inspired neuro-symbolic runtime, with explicit modules for semantic parsing, working memory, mood/control signals, and local LLM synthesis.",
@@ -150,12 +183,39 @@ defmodule Core.Response.LlmPrompt do
       # after generic mood/personality uncertainty shaping so weak LIFG
       # noun sense confidence cannot cause a redundant clarification.
       Core.Response.ProjectedExpression.prompt(map_get(features, :projected_expression)),
+      RequestStructure.prompt(map_get(features, :request_structure)),
       "Respond to the user's actual request in the most natural useful form."
     ]
     |> Enum.reject(&blank?/1)
     |> Enum.join("\n")
     |> String.trim()
+    end
   end
+
+  defp conversation_focus_shaping(%{topic: topic} = focus)
+       when is_binary(topic) and byte_size(topic) > 0 do
+    temporal =
+      case Map.get(focus, :temporal_reference) do
+        %{year: year, relation: relation} when is_integer(year) ->
+          " The current question refers to year #{year} (#{relation} relative to the runtime date)."
+        _ -> ""
+      end
+
+    subtopic =
+      case Map.get(focus, :subtopic) do
+        value when is_binary(value) and value != "" ->
+          " Current subtopic: " <> value <> " (referent context, not verified facts)."
+
+        _ ->
+          ""
+      end
+
+    "Same-session conversational subject (user-provided, not verified fact): " <>
+      topic <> "." <> subtopic <> temporal <>
+      " Retain this subject across short follow-ups; obtain dated evidence for current events."
+  end
+
+  defp conversation_focus_shaping(_), do: ""
 
   # Verified source support outranks low-confidence lexical *word senses*
   # for this particular factual answer. Keep that distinction near the end
@@ -353,6 +413,17 @@ defmodule Core.Response.LlmPrompt do
   end
 
   defp reference_priority_shaping(_), do: ""
+
+  defp news_priority_shaping(%{
+         status: :retrieved,
+         resolution: :headlines_available,
+         routing_trigger: :public_polling_question
+       }) do
+    "POLLING PRIORITY: Core may have dated headlines that report poll figures, " <>
+      "but these are NOT a verified poll series. Do not infer survey fieldwork, " <>
+      "population, methodology, comparable trend or causes from publication dates " <>
+      "or headline percentages. Reflection will provide the bounded evidence answer."
+  end
 
   defp news_priority_shaping(%{status: :retrieved, resolution: :headlines_available}) do
     "CURRENT-EVENT PRIORITY: recent dated headlines have ALREADY been retrieved. " <>

@@ -4,6 +4,33 @@
 
 The ML track calibrates bounded self-state signals. It does not replace the symbolic self-model.
 
+## Operational Self-Awareness V1 — Scope Frozen
+
+**Release contract:** docs/operational_self_awareness_v1.md
+**Phase 9A ingress inventory:** docs/operational_v1_wm_ingress_inventory.md
+
+V1 is a finite engineering demonstration, **not** a claim of sentience.
+Every release criterion must have independent, reproducible evidence before
+sign-off. Unit-test success alone is insufficient.
+
+- [x] Freeze eight V1 acceptance criteria and non-goals.
+- [x] Add a fail-closed evidence-register audit that cannot approve its own claims.
+- [x] Record the initial Phase 9A Working Memory ingress inventory and adversarial test plan.
+- [ ] Reconfirm complete green baseline after latest semantic-review hash fix.
+- [ ] Prove universal canonical BasalGanglia WM admission with bypass controls.
+- [ ] Collect independently reviewed, truly held-out semantic evidence.
+- [ ] Demonstrate bounded, reversible learning with regression and rollback gates.
+- [ ] Demonstrate verified continuity and improvements after restart.
+- [ ] Add read-only, grounded code/host introspection with unknown-state handling.
+- [ ] Reproduce a longitudinal self-correction experiment and obtain independent sign-off.
+
+Readiness command (no application startup):
+
+    mix run --no-start scripts/audit_operational_awareness_v1.exs
+
+A complete declared evidence register can be *ready for external audit*,
+never automatically release-approved.
+
 ---
 
 ## 0) Architectural Constraints
@@ -59,10 +86,16 @@ Current status:
 - [x] `Brain.SelfCalibration.Evaluator` compares predictions against labels.
 - [x] Axon-backed calibration model, training artifact path, and advisory predictor exist.
 - [x] Baseline/Axon comparison and explicit blend telemetry exist.
+- [x] Document the initial ingress/path inventory and required bypass regression cases
+  (docs/operational_v1_wm_ingress_inventory.md). This does not establish full coverage.
 - [x] Initial SelfModel -> WM admission coupling exists for vigilance, uncertainty, inhibition, and cognitive load.
 - [x] Explicit bounded self-state bias function exists.
 - [x] Self-state gate contribution is telemetry-visible.
 - [x] Neutral/default self-state preserves previous gate behavior.
+- [x] Implement source-shape checks for privileged conversation/verified-semantics
+  WM frames and protect dictionary-shaped lexical senses from source-spoofed
+  evidence floors (new regression tests require local execution; see
+  docs/operational_v1_wm_ingress_inventory.md).
 - **Active frontier:** Phase 9 cognitive gating consolidation and behavior coupling.
 
 ---
@@ -747,6 +780,13 @@ Deliverables:
 - [ ] Ensure all WM ingress paths obey the same canonical gate.
 - [ ] Ensure Hippocampus/recall ingress obeys the canonical gate.
 - [ ] Ensure Curiosity/Thalamus/DLPFC ingress obeys the canonical gate.
+- [x] Add production-source AST writer-inventory tripwire, a documented
+  writer review list, and synthetic unreviewed-writer regression tests
+  (local execution pending; docs/operational_v1_wm_ingress_inventory.md).
+  This guards recognized source patterns and is not exhaustive runtime proof.
+- [x] Add runtime mutation-path assertions for Brain WM configuration eviction,
+  defocus, and Stage1 LIFG ingress; capacity eviction now emits removal-only
+  telemetry (local tests pending; see docs/operational_v1_wm_ingress_inventory.md).
 - [ ] Tests proving no path bypasses the canonical gate.
 - [ ] Tests proving self-state modulation cannot bypass hard evidence/rule gates.
 - [ ] Preserve bounded scores and telemetry across all gate paths.
@@ -762,6 +802,54 @@ Notes:
 - If code or config still uses `lifg_min_score`, treat that name as
   implementation-specific. A future cleanup may generalize it to a concept such
   as `evidence_floor` or `min_input_score`.
+
+### Phase 9B - Reflective Agency Outcome Verification
+
+**Advisory v1 implementation** (see docs/reflective_agency_v1.md):
+
+- [x] Separate command-executed receipts from independently verified outcomes.
+- [x] Require matching decision trace, command ID, and current live Brain snapshot
+  before verifying an endogenous self-state observation.
+- [x] Attach a bounded evaluation and reflection to the Core autonomy trace.
+- [x] Reject stale, missing, invalid, mismatched, or deferred evidence without
+  treating an execution receipt as proof of success.
+- [x] Add a shadow-only formal derivation error -> recompute -> proof replay
+  experiment; see docs/reflective_formal_correction_shadow.md.
+- [x] Record default-on, read-only LIFG role diagnostics on every real
+  production pass with independently checked dictionary/POS witnesses.
+- [x] Persist session-scoped lexical accountability receipts in the existing
+  agency_events ledger with fail-closed unavailable/skipped statuses and
+  explicit isolation from behavioral agency-memory signals
+  (docs/reflective_lexical_role_shadow.md).
+- [x] Add a default-on, read-only semantic-correction evaluation trace to
+  the production Core pipeline and its existing accountability ledger.
+- [x] Implement bounded *synthetic fixture* reference comparisons that track
+  wrong-to-right, right-to-wrong, both-wrong, abstentions and duplicate cases
+  (docs/reflective_semantic_correction_evaluator.md). Supplied labels are
+  explicitly unauthenticated and cannot authorize a policy change.
+- [x] Build a bounded sealed holdout runner with declared two-reviewer
+  agreement, current-sentence label binding, exact/case-insensitive development
+  overlap checks, and fail-closed scoring (docs/semantic_holdout_benchmark.md).
+- [x] Add real-dictionary blind review packet generation, two separate review
+  sheets, strict consensus and dictionary-inventory freeze checks
+  (docs/semantic_human_review_protocol.md); no gold labels fabricated.
+- [ ] Collect a genuinely independent, human-reviewed, frozen sense-ID holdout
+  dataset and externally validate reviewer and training-corpus provenance.
+- [ ] Independently adjudicate lexical sense correctness on held-out utterances
+  with separately authenticated labels; a scored fixture is not gold truth.
+- [ ] Add a separately implemented or external oracle for semantic correction;
+  formal replay currently shares the existing reducer.
+- [ ] Persist independently corroborated outcome receipts with typed evidence IDs.
+- [ ] Add held-out symbolic error-detection and alternate-strategy comparisons.
+- [ ] Permit bounded policy adaptation only after repeated verified improvements.
+- [ ] Revisit legacy goal-completion rules after independent verification is proven.
+
+The initial verification is about **observability** of the self-model, not
+consciousness, reasoning-quality improvement, or completed reflective learning.
+Phase 9A's existing code and regression tests still require local runtime
+validation before checking off all remaining gating-consolidation deliverables.
+
+---
 
 ### Phase 10 - Goal Stack And Motivational Layer
 

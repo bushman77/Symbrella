@@ -32,6 +32,82 @@ defmodule SymbrellaWeb.BrainHTMLTest do
     assert html =~ "70.0%"
   end
 
+  test "WM panel exposes session attention and gate provenance" do
+    html =
+      render_component(&BrainHTML.wm_panel/1,
+        wm: %{
+          source: "brain",
+          size: 1,
+          capacity: 12,
+          items: [
+            %{
+              id: "comprehension:example",
+              source: :comprehension,
+              payload: %{
+                kind: :comprehension_frame,
+                context: %{
+                  topic: "Russia-Ukraine war",
+                  temporal_reference: %{year: 2026, relation: :current},
+                  verification: :conversation_context_only,
+                  attention: %{
+                    scope: :session,
+                    transition: :sustain,
+                    salience: 1.0,
+                    goal_terms: ["Russia-Ukraine war"]
+                  }
+                }
+              }
+            }
+          ]
+        })
+
+    assert html =~ "Conversational Attention"
+    assert html =~ "Russia-Ukraine war"
+    assert html =~ "sustain"
+    assert html =~ "1.000"
+    assert html =~ "Admitted via Basal Ganglia"
+    assert html =~ "2026"
+    assert html =~ "not verified facts"
+    assert html =~ "attention-copy-target"
+  end
+
+  test "WM distinguishes a gate-admitted frame with no attention goal" do
+    html =
+      render_component(&BrainHTML.wm_panel/1,
+        wm: %{
+          items: [
+            %{payload: %{kind: :comprehension_frame,
+              context: %{verification: :conversation_context_only,
+                attention: %{scope: :session, transition: :release,
+                  salience: 0.0, goal_terms: []}}}}
+          ]
+        })
+
+    assert html =~ "No attention goal"
+    assert html =~ "context frame only"
+    assert html =~ "Admitted via Basal Ganglia"
+    assert html =~ "0.000"
+  end
+
+  test "WM shows inherited news subtopic as distinct from primary topic" do
+    html =
+      render_component(&BrainHTML.wm_panel/1,
+        wm: %{
+          items: [
+            %{payload: %{kind: :comprehension_frame,
+              context: %{topic: "the Ukraine - Russia war",
+                subtopic: "peace negotiations", current_events?: true,
+                attention: %{scope: :session, transition: :sustain,
+                  salience: 1.0, goal_terms: ["the Ukraine - Russia war"]}}}}
+          ]
+        })
+
+    assert html =~ "peace negotiations"
+    assert html =~ "Established"
+    assert html =~ "Dated news required"
+    assert html =~ "sustain"
+  end
+
   test "hud_row formats integer clock telemetry without crashing" do
     html =
       render_component(&BrainHTML.hud_row/1,
@@ -216,6 +292,21 @@ defmodule SymbrellaWeb.BrainHTMLTest do
       assert y >= 0 and y <= 406
       assert defn.tweak == %{dx: 0.0, dy: 0.0, s: 1.0}
     end
+  end
+
+  test "attention, WM gate and Thalamus expose their actual diagnostic signals" do
+    salience = SymbrellaWeb.Region.Registry.defn(:salience)
+    assert Brain.Attention in salience.modules
+    assert Brain.Salience in salience.modules
+    assert Core.Brain.WM.Comprehension in salience.modules
+    assert [:core, :wm, :attention] in salience.telemetry
+    assert [:brain, :salience, :boost] in salience.telemetry
+
+    basal_ganglia = SymbrellaWeb.Region.Registry.defn(:basal_ganglia)
+    assert [:brain, :gate, :decision] in basal_ganglia.telemetry
+
+    thalamus = SymbrellaWeb.Region.Registry.defn(:thalamus)
+    assert [:brain, :thalamus, :curiosity, :decision] in thalamus.telemetry
   end
 
   test "brain map region paths come from the shared SVG mask asset" do

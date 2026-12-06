@@ -1,5 +1,5 @@
 /*
- * Symbrella complete Brain report export.
+ * Symbrella Brain report and individual diagnostic clipboard export.
  *
  * Intentionally served as a standalone static asset: this feature must work
  * even when the Termux Tailwind or esbuild binaries are unavailable.
@@ -15,6 +15,14 @@
   const ROOT_ID = "brain-report-root";
   const DIALOG_ID = "brain-report-export-dialog";
 
+  function readTarget(target) {
+    if (!target) return "";
+    const value = typeof target.value === "string"
+      ? target.value
+      : (target.innerText || target.textContent || "");
+    return value.trim();
+  }
+
   function readSection(section, root) {
     const selectors = (section.getAttribute("data-brain-report-source") || "")
       .split(",")
@@ -24,8 +32,8 @@
     for (const selector of selectors) {
       const source = root.querySelector(selector);
       if (source) {
-        const value = source.value == null ? source.textContent : source.value;
-        if (typeof value === "string" && value.trim()) return value.trim();
+        const value = readTarget(source);
+        if (value) return value;
       }
     }
 
@@ -91,12 +99,13 @@
     return legacyCopy(report);
   }
 
-  function downloadReport(report) {
+  function downloadReport(report, title) {
     const blob = new Blob([report], { type: "text/plain;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
-    link.download = "symbrella-brain-report-" +
+    const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+    link.download = "symbrella-" + (slug || "diagnostics") + "-" +
       new Date().toISOString().replace(/[:.]/g, "-") + ".txt";
     document.body.appendChild(link);
     try {
@@ -107,7 +116,7 @@
     }
   }
 
-  function showReport(report, blocked) {
+  function showReport(report, blocked, title) {
     const previous = document.getElementById(DIALOG_ID);
     if (previous) previous.remove();
 
@@ -115,7 +124,7 @@
     overlay.id = DIALOG_ID;
     overlay.setAttribute("role", "dialog");
     overlay.setAttribute("aria-modal", "true");
-    overlay.setAttribute("aria-label", "Complete Brain report");
+    overlay.setAttribute("aria-label", title);
     overlay.style.cssText =
       "position:fixed;inset:0;background:rgba(0,0,0,.72);z-index:10000;" +
       "padding:12px;display:flex;align-items:center;justify-content:center;";
@@ -129,19 +138,19 @@
     const heading = document.createElement("strong");
     heading.textContent = blocked
       ? "Clipboard unavailable - report ready to select or save"
-      : "Complete Brain Report";
+      : title;
 
     const help = document.createElement("p");
     help.style.cssText = "font:14px system-ui;margin:0;";
     help.textContent = blocked
       ? "Your browser blocked automatic copying. Long-press the text to select/copy it, or save it as a .txt file."
-      : "All currently retained diagnostics are below. Select the text or save a .txt file.";
+      : "The captured diagnostics are below. Select the text or save a .txt file.";
 
     const field = document.createElement("textarea");
     field.value = report;
     field.readOnly = true;
     field.spellcheck = false;
-    field.setAttribute("aria-label", "Complete Brain diagnostics text");
+    field.setAttribute("aria-label", title + " text");
     field.style.cssText =
       "width:100%;min-height:240px;height:52vh;resize:vertical;white-space:pre;" +
       "font:12px monospace;background:#f8fafc;color:#111;border:1px solid #aaa;" +
@@ -162,7 +171,7 @@
     const save = document.createElement("button");
     save.type = "button";
     save.textContent = "Download .txt";
-    save.addEventListener("click", function () { downloadReport(report); });
+    save.addEventListener("click", function () { downloadReport(report, title); });
 
     const close = document.createElement("button");
     close.type = "button";
@@ -202,6 +211,8 @@
     document.body.appendChild(toast);
     setTimeout(function () { toast.remove(); }, 3000);
 
+    // Individual buttons retain their labels; the toast supplies feedback.
+    if (button.id !== COPY_ID) return;
     const label = button.querySelector("[data-brain-copy-label]");
     if (label) label.textContent = message;
     clearTimeout(button._brainReportReset);
@@ -213,38 +224,40 @@
   }
 
   document.addEventListener("click", async function (event) {
-    // Native Open Report Text / Download .txt anchors must always work,
-    // regardless of whether JavaScript is healthy.
-    const button = event.target.closest("#" + COPY_ID);
-    if (!button) return;
-
+    // Capture only diagnostic export controls, preventing older cached hooks
+    // from writing twice. Native Open Report Text / Download links still work.
+    const button = event.target.closest?.("#" + COPY_ID + ", [data-clipboard-target]");
+    if (!button || button.disabled) return;
     event.preventDefault();
+    event.stopPropagation();
+
+    if (button.dataset.brainCopyBusy === "1") return;
+    button.dataset.brainCopyBusy = "1";
+    const fullReport = button.id === COPY_ID;
+    const title = fullReport ? "Brain Report" :
+      (button.dataset.clipboardTitle || "Diagnostics");
+    let report = "";
 
     try {
-      const report = buildReport(document.getElementById(ROOT_ID));
+      // Capture the current DOM before clipboard permission or a LiveView patch.
+      report = fullReport
+        ? buildReport(document.getElementById(ROOT_ID))
+        : readTarget(document.querySelector(button.dataset.clipboardTarget));
       if (!report) {
-        markButton(button, "Report unavailable");
-        alert("Brain report is unavailable. Refresh the page and try again.");
+        markButton(button, "No diagnostics available to copy");
         return;
       }
 
-      // Handle one click at a time. The report is already captured at click.
-      if (button.dataset.brainCopyBusy === "1") return;
-      button.dataset.brainCopyBusy = "1";
-
-      try {
-        const copied = await copyReport(report);
-        markButton(button, copied ? "Copied!" : "Open report to copy");
-        if (!copied) showReport(report, true);
-      } finally {
-        button.dataset.brainCopyBusy = "0";
-      }
-    } catch (error) {
-      markButton(button, "Open report to copy");
-      const report = buildReport(document.getElementById(ROOT_ID));
-      if (report) showReport(report, true);
+      const copied = await copyReport(report);
+      markButton(button, copied ? "Copied!" : "Open report to copy");
+      if (!copied) showReport(report, true, title);
+    } catch (_) {
+      markButton(button, report ? "Open report to copy" : "Diagnostics unavailable");
+      if (report) showReport(report, true, title);
+    } finally {
+      button.dataset.brainCopyBusy = "0";
     }
-  });
+  }, true);
 
   // Visible in browser developer tools for diagnosing stale/missing assets.
   window.SymbrellaBrainReport = { buildReport: buildReport };

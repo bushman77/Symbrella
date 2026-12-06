@@ -86,6 +86,14 @@ defmodule Symbrella.Application do
       # caller and can terminate concurrent history reads.
       Core.Response.LlmChatHistoryOwner,
 
+      # A separate protected semantic timeline, supervised independently of
+      # the LLM prompt-history owner and individual request processes.
+      Core.Discourse.Ledger.Owner,
+
+      # Explicit, temporary human approvals for Colony replies. No polling or
+      # outbound writes occur from this supervised store.
+      Core.Social.ColonyDraftStore,
+
       # Local LLM ownership and boot control.
       {Llm, []},
       {Llm.BootGate, []},
@@ -108,6 +116,10 @@ defmodule Symbrella.Application do
 
       # Working memory and brain coordination.
       Brain,
+
+      # Receive learned Axon state predictions as observations only.
+      # The receptor never actuates mood, memory, decisions or neural weights.
+      Brain.Neural.SignalReceptor,
 
       # Ephemeral, experience-driven synaptic weights in shadow mode only.
       Brain.Synapses.Shadow,
@@ -157,6 +169,10 @@ defmodule Symbrella.Application do
       # unless independently enabled; it never sends unsolicited chat.
       {Core.Curiosity.Investigator, []},
 
+      # Separate session-scoped clarification receipts and verified lexical
+      # feedback. Never rewrites symbolic facts or proof-based Curiosity.
+      {Core.Curiosity.ClarificationLoop, []},
+
       # Observes self-portrait salience.
       Brain.DriveLoop
     ]
@@ -179,35 +195,24 @@ defmodule Symbrella.Application do
   # --------------------------------------------------
 
   defp maybe_camera_child do
-    opts =
-      Application.get_env(
-        :brain,
-        Brain.Camera,
-        []
-      )
+    camera_opts = Application.get_env(:brain, Brain.Camera, [])
+    cortex_opts = Application.get_env(:brain, Brain.Visual.Cortex, [])
 
-    if camera_enabled?(opts) do
-      bridge_opts =
-        Application.get_env(
-          :brain,
-          Brain.Camera.ObservationBridge,
-          []
-        )
+    # The visual cortex is a permanent cognitive region, not a camera driver.
+    # Keep it supervised and queryable even without any camera configured.
+    cortex = [{Brain.Visual.Cortex, cortex_opts}]
 
-      decoder_opts =
-        Application.get_env(
-          :brain,
-          Brain.Visual.DebugDecoder,
-          []
-        )
+    if camera_enabled?(camera_opts) do
+      bridge_opts = Application.get_env(:brain, Brain.Camera.ObservationBridge, [])
 
-      [
-        {Brain.Camera, opts},
-        {Brain.Camera.ObservationBridge, bridge_opts},
-        {Brain.Visual.DebugDecoder, decoder_opts}
-      ]
+      # Attach both telemetry consumers BEFORE starting camera capture.
+      cortex ++
+        [
+          {Brain.Camera.ObservationBridge, bridge_opts},
+          {Brain.Camera, camera_opts}
+        ]
     else
-      []
+      cortex
     end
   end
 

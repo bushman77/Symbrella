@@ -30,7 +30,17 @@ defmodule Brain.Blackboard do
   # Keep this list small + high-signal. Add more as needed.
   @telemetry_events [
     [:brain, :wm, :update],
+    # One compact focus/salience observation per completed comprehension turn.
+    # Metadata deliberately excludes user text and session identifiers.
+    [:core, :wm, :attention],
     [:brain, :pipeline, :lifg_stage1, :stop],
+    # Bounded read-only whole-sentence hypothesis adjudication.
+    [:core, :lifg, :structural_competition],
+    # P-057 compact conceptual evidence and morphology delivery audit.
+    [:core, :lifg, :conceptual_competition],
+    [:brain, :lifg, :candidate_pruning],
+    # Typed composition outcome only; full derivation stays in SemanticInput.
+    [:core, :semantic, :composition],
     [:brain, :pfc, :policy],
     [:brain, :pfc, :status],
 
@@ -40,6 +50,15 @@ defmodule Brain.Blackboard do
     [:core, :intent, :selected],
     [:core, :response, :prompt],
     [:core, :response, :complete],
+    # Colony lexical shadow and separately opt-in *real* transient neuron
+    # stimulation. Both remain distinct from chat, WM and learned knowledge.
+    [:core, :social, :cognitive_shadow],
+    [:core, :social, :neuron_observation],
+
+    # Axon nervous-system readout: actual model forecasts and later masked
+    # accuracy measurements, NEVER mood/WM control or verified evidence.
+    [:brain, :neural, :state_prediction],
+    [:brain, :neural, :state_evaluation],
 
     # SelfPortrait-friendly signals (compact, high-signal)
     [:brain, :lifg, :stage1, :winner],

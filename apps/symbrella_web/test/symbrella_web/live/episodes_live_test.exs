@@ -27,7 +27,8 @@ defmodule SymbrellaWeb.EpisodesLiveTest do
     assert has_element?(view, "#episodes-list")
     assert has_element?(view, "#episode-copy-button-#{episode.id}")
     assert has_element?(view, "#episode-copy-#{episode.id}")
-    assert html =~ ~s(phx-hook="ClipboardCopy")
+    refute html =~ ~s(phx-hook="ClipboardCopy")
+    assert html =~ ~s(data-clipboard-title="Episode JSON")
     assert html =~ ~s(data-clipboard-target="#episode-copy-#{episode.id}")
   end
 end
