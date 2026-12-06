@@ -14,8 +14,9 @@ defmodule Core.Semantic.ContextualLocation do
   alias Core.Semantic.{AssertionBoundary, ProvisionalInterpretation}
   alias Core.Brain.Runtime
 
-  @word ~r/\A[\p{L}][\p{L}\p{M}'-]{0,39}\z/u
-  @containment ~r/\A(?:the|a|an) ([\p{L}][\p{L}\p{M}'-]{0,39}) is in ((?:the|a|an) [\p{L}][\p{L}\p{M}'-]{0,39}(?: [\p{L}][\p{L}\p{M}'-]{0,39})?)\z/u
+  @entity_key ~r/\A[\p{L}][\p{L}\p{M}'-]{0,39}(?: [\p{L}][\p{L}\p{M}'-]{0,39})?\z/u
+  @containment ~r/\A(?:the|a|an) ([\p{L}][\p{L}\p{M}'-]{0,39}(?: [\p{L}][\p{L}\p{M}'-]{0,39})?) is in ((?:the|a|an) [\p{L}][\p{L}\p{M}'-]{0,39}(?: [\p{L}][\p{L}\p{M}'-]{0,39})?)\z/u
+  @max_containment_links 4
 
   @doc "Persist only the revalidated current user report, never a recalled report."
   def remember(si, opts) when is_map(si) and is_list(opts) do
@@ -99,7 +100,7 @@ defmodule Core.Semantic.ContextualLocation do
          true <- Runtime.pid_alive?(Brain.Hippocampus),
          {:ok, %{operation: :locate_entity, requested_relation: :location,
                  target: %{lemma: noun, surface: surface}}} <- ProvisionalInterpretation.verified(si),
-         true <- is_binary(noun) and Regex.match?(@word, noun) and surface == "the " <> noun,
+         true <- is_binary(noun) and Regex.match?(@entity_key, noun) and surface == "the " <> noun,
          %{report_schema: :bounded_containment_v1, object: ^noun, position: "in",
            location: container, provenance: :user_reported, session_id: prior,
            episode_id: id, original_sentence: sentence, source_turn_sha256: digest,
@@ -150,7 +151,7 @@ defmodule Core.Semantic.ContextualLocation do
          digest when is_binary(digest) <- Map.get(context, :turn_sha256),
          true <- is_binary(sentence) and digest == digest_text(sentence),
          {noun, basis} <- focus_subject(si, context),
-         true <- is_binary(noun) and Regex.match?(@word, noun),
+         true <- is_binary(noun) and Regex.match?(@entity_key, noun),
          true <- consistent_focus?(context, noun) do
       focus = %{
         subject: noun, subject_surface: "the " <> noun,
@@ -202,12 +203,15 @@ defmodule Core.Semantic.ContextualLocation do
   # of a location report or of the broader sentence-meaning composer.
   defp explicit_where_subject(%{sentence: sentence} = si) when is_binary(sentence) do
     with true <- byte_size(sentence) <= 180 and String.valid?(sentence),
-         [_, noun] <- Regex.run(~r/\A\s*where\s+is\s+the\s+([\p{L}][\p{L}\p{M}'-]{0,39})\s*\??\s*\z/iu, sentence),
-         noun <- String.downcase(noun),
-         [%{index: 0, word: "where"}, %{index: 1, word: "is"},
-          %{index: 2, word: "the"}, %{index: 3, word: ^noun}] <-
-           Core.Syntax.Signatures.chart_nodes(si),
-         true <- Core.Semantic.LexicalWitness.attested_pos?(si, noun, "noun") do
+         [_, description] <- Regex.run(~r/\A\s*where\s+is\s+the\s+([\p{L}][\p{L}\p{M}'-]{0,39}(?:\s+[\p{L}][\p{L}\p{M}'-]{0,39})?)\s*\??\s*\z/iu, sentence),
+         words <- description |> String.downcase() |> String.split(~r/\s+/u, trim: true),
+         noun <- Enum.join(words, " "),
+         nodes <- Core.Syntax.Signatures.chart_nodes(si),
+         true <- Enum.map(nodes, & &1.index) == Enum.to_list(0..(length(words) + 2)),
+         true <- Enum.map(nodes, & &1.word) == ["where", "is", "the" | words],
+         true <- Core.Semantic.LexicalWitness.attested_pos?(si, List.last(words), "noun"),
+         true <- length(words) == 1 or
+           Core.Semantic.LexicalWitness.attested_pos?(si, hd(words), "adjective") do
       noun
     else
       _ -> nil
@@ -289,7 +293,7 @@ defmodule Core.Semantic.ContextualLocation do
   end
 
   defp bind_question_subject(%{subject_surface: "the " <> noun}, _si, _session) do
-    if Regex.match?(@word, noun), do: {:ok, noun, :explicit_subject}, else: :error
+    if Regex.match?(@entity_key, noun), do: {:ok, noun, :explicit_subject}, else: :error
   end
 
   defp bind_question_subject(%{subject_surface: "it"}, _si, session) do
@@ -306,7 +310,7 @@ defmodule Core.Semantic.ContextualLocation do
          true <- owner_digest == digest_text(owner),
          true <- basis in [:reported_location, :explicit_location_question,
            :contextual_location_comparison],
-         true <- is_binary(noun) and Regex.match?(@word, noun) and surface == "the " <> noun,
+         true <- is_binary(noun) and Regex.match?(@entity_key, noun) and surface == "the " <> noun,
          true <- consistent_focus?(previous, noun) do
       {:ok, noun, :admitted_location_focus}
     else
@@ -315,7 +319,7 @@ defmodule Core.Semantic.ContextualLocation do
   end
 
   defp valid_comparison_binding?(%{subject_surface: "it"}, noun, :admitted_location_focus),
-    do: is_binary(noun) and Regex.match?(@word, noun)
+    do: is_binary(noun) and Regex.match?(@entity_key, noun)
   defp valid_comparison_binding?(%{subject_surface: surface}, noun, :explicit_subject),
     do: is_binary(noun) and surface == "the " <> noun
   defp valid_comparison_binding?(_, _, _), do: false
@@ -335,11 +339,25 @@ defmodule Core.Semantic.ContextualLocation do
       matching_prior = Enum.find(older, &(&1.container == requested))
       previous = Enum.find(older, &(&1.container != current.container))
 
+      # A direct mismatch is not a proof of exclusion. Follow the latest
+      # definite containment links, never the historical alternative locations.
+      search = if current.container == requested do
+        %{status: :direct_match, inference: nil}
+      else
+        containment_search(owner, session, current, requested)
+      end
+
+      status = cond do
+        current.container == requested -> :matches_latest_report
+        is_map(search.inference) -> :inferred_containment
+        true -> :different_from_latest_report
+      end
+
       %{
         subject: noun, binding: binding, relation: :in,
         requested_container: requested, temporal_scope: question.temporal_scope,
-        status: if(current.container == requested, do: :matches_latest_report,
-          else: :different_from_latest_report),
+        status: status, containment_search: search.status,
+        derived_location: search.inference,
         prior_requested_report: matching_prior,
         previous_distinct_report: previous, latest_report: current,
         history_limit: 8, factual_authority?: false
@@ -351,6 +369,84 @@ defmodule Core.Semantic.ContextualLocation do
     _ -> nil
   catch
     :exit, _ -> nil
+  end
+
+  # Walk only exact definite names, retaining the actual newest report for
+  # each edge. An indefinite container does not identify a unique next node.
+  # Reject cycles anywhere in the explored chain, even after a target match.
+  defp containment_search(owner, session, current, requested) do
+    with "the " <> key <- current.subject_surface,
+         true <- key == current.subject,
+         "the " <> _ <- requested do
+      case walk_containment(owner, session, [current], MapSet.new([key])) do
+        {:cycle, _} ->
+          %{status: :cycle_detected, inference: nil}
+
+        {termination, links} ->
+          case Enum.find_index(links, &(&1.container == requested)) do
+            index when is_integer(index) and index >= 1 ->
+              premises = Enum.take(links, index + 1)
+              %{status: :matched_chain, inference: %{
+                subject: current.subject, subject_surface: current.subject_surface,
+                relation: :in, container: requested,
+                rule: :transitive_containment, premises: premises,
+                source_episode_ids: Enum.map(premises, & &1.source_episode_id),
+                source: :derived_from_speaker_reports, factual_authority?: false,
+                assumptions: [:same_named_entities, :contemporaneous_latest_reports]
+              }}
+
+            _ -> %{status: termination, inference: nil}
+          end
+      end
+    else
+      _ -> %{status: :unbound_entity, inference: nil}
+    end
+  end
+
+  defp walk_containment(owner, session, links, visited) do
+    case List.last(links).container do
+      "the " <> key ->
+        cond do
+          MapSet.member?(visited, key) ->
+            {:cycle, links}
+
+          length(links) >= @max_containment_links ->
+            {:depth_limit, links}
+
+          not Regex.match?(@entity_key, key) ->
+            {:unbound_entity, links}
+
+          true ->
+            # A legacy head-keyed placement for exactly this descriptive
+            # entity may be a later update. Conservatively abstain rather
+            # than join a potentially superseded typed edge.
+            case latest_definite_link(owner, key, session) do
+              %{} = next ->
+                walk_containment(owner, session, links ++ [next], MapSet.put(visited, key))
+
+              _ -> {:no_valid_next_link, links}
+            end
+        end
+
+      _ -> {:unbound_entity, links}
+    end
+  end
+
+  defp latest_definite_link(owner, key, session) do
+    head = key |> String.split(" ", trim: true) |> List.last()
+    legacy = if head != key, do: Brain.Hippocampus.user_observation(owner, head)
+
+    # Never treat a bare head as equivalent to a descriptive key. A legacy
+    # exact-object movement cannot be ordered safely without provenance.
+    legacy_conflict? = match?(%{object: ^key}, legacy) and
+      not match?(%{report_schema: :bounded_containment_v1}, legacy)
+
+    unless legacy_conflict? do
+      case validated_report(Brain.Hippocampus.user_observation(owner, key), key, session) do
+        %{subject_surface: "the " <> ^key} = report -> report
+        _ -> nil
+      end
+    end
   end
 
   defp validated_report(%{report_schema: :bounded_containment_v1, object: noun,

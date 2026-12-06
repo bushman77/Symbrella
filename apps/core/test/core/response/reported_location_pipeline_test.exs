@@ -277,6 +277,76 @@ defmodule Core.Response.ReportedLocationPipelineTest do
     assert Brain.Hippocampus.user_observation_history(owner, "coin", 8) == history
   end
 
+  test "descriptive containment chains retain current source episodes and reject cycles",
+      %{session: sid, owner: owner} do
+    for {word, pos} <- [{"coin", "noun"}, {"drawer", "noun"}, {"desk", "noun"},
+      {"box", "noun"}, {"red", "adjective"}, {"blue", "adjective"},
+      {"wooden", "adjective"}, {"green", "adjective"}, {"is", "verb"},
+      {"it", "pronoun"}, {"in", "preposition"}, {"the", "determiner"}], do: seed(word, pos)
+
+    turn("The coin is in the red drawer.", sid, true)
+    report = turn("The red drawer is in the wooden desk.", sid, true)
+    assert %{subject: "red drawer", subject_surface: "the red drawer",
+      container: "the wooden desk", factual_authority?: false} =
+      report.wm_context.reported_location
+    assert %{episode_id: drawer_id, object: "red drawer"} =
+      Brain.Hippocampus.user_observation(owner, "red drawer")
+    assert %{episode_id: coin_id} = Brain.Hippocampus.user_observation(owner, "coin")
+    refute Brain.Hippocampus.user_observation(owner, "drawer")
+
+    turn("The blue drawer is in the green box.", sid, true)
+    assert %{location: "the green box"} = Brain.Hippocampus.user_observation(owner, "blue drawer")
+    assert %{episode_id: ^drawer_id} = Brain.Hippocampus.user_observation(owner, "red drawer")
+
+    browser = sid <> "-chain"
+    on_exit(fn -> Brain.defocus(Comprehension.frame_id(browser)) end)
+    Brain.defocus(Comprehension.frame_id(sid))
+
+    result = turn("Is the coin in the wooden desk?", browser)
+    assert %{status: :inferred_containment, containment_search: :matched_chain,
+      derived_location: %{rule: :transitive_containment, source_episode_ids: [^coin_id, ^drawer_id],
+        source: :derived_from_speaker_reports, container: "the wooden desk",
+        factual_authority?: false} = proof} = result.wm_context.location_comparison
+    assert Enum.map(proof.premises, & &1.subject) == ["coin", "red drawer"]
+    assert result.response_text =~ "I infer"
+    assert result.response_text =~ "the wooden desk"
+    assert %{provenance: :derived_from_speaker_reports, factual_claims?: false,
+      llm_called?: false} = result.response_meta.response_reflection
+    assert %{episode_id: ^coin_id, location: "the red drawer"} =
+      Brain.Hippocampus.user_observation(owner, "coin")
+    assert length(Brain.Hippocampus.user_observation_history(owner, "coin", 8)) == 1
+
+    explicit = turn("Is the red drawer in the wooden desk?", browser)
+    assert %{subject: "red drawer", status: :matches_latest_report} =
+      explicit.wm_context.location_comparison
+    pronoun = turn("Is it in the wooden desk?", browser)
+    assert %{subject: "red drawer", status: :matches_latest_report} =
+      pronoun.wm_context.location_comparison
+
+    wrong = turn("Is the coin in the green box?", browser)
+    assert %{status: :different_from_latest_report, derived_location: nil} =
+      wrong.wm_context.location_comparison
+
+    turn("The red drawer is in the blue box.", sid, true)
+    moved = turn("Is the coin in the wooden desk?", browser)
+    assert %{status: :different_from_latest_report, derived_location: nil} =
+      moved.wm_context.location_comparison
+    updated = turn("Is the coin in the blue box?", browser)
+    assert %{status: :inferred_containment, derived_location: %{source_episode_ids: [^coin_id, newer_id]}} =
+      updated.wm_context.location_comparison
+    refute newer_id == drawer_id
+
+    turn("The blue box is in the red drawer.", sid, true)
+    cyclic = turn("Is the coin in the blue box?", browser)
+    assert %{status: :different_from_latest_report, containment_search: :cycle_detected,
+      derived_location: nil} = cyclic.wm_context.location_comparison
+    refute cyclic.response_text =~ "I infer"
+
+    Application.put_env(:symbrella, :memory_owner_id, owner <> "-foreign")
+    denied = turn("Is the coin in the blue box?", browser)
+    refute Map.has_key?(denied.wm_context, :location_comparison)
+  end
+
   test "only a whole affirmative statement with supported roles can introduce a report" do
     cells = for word <- ["coin", "jar"], do: %{norm: word, pos: "noun", id: "#{word}|noun|1"}
     input = fn text ->

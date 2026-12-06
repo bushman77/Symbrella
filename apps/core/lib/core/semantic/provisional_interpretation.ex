@@ -42,6 +42,15 @@ defmodule Core.Semantic.ProvisionalInterpretation do
                 :location, [:wh_location, :copula, :nominal_surface],
                 [:referent_binding, :location])
 
+            {:ok, ["where", "is", "the", modifier, noun]} ->
+              if nominal_description?(si, [modifier, noun]) do
+                make(si, :locate_entity, :question, modifier <> " " <> noun,
+                  "the " <> modifier <> " " <> noun, :location,
+                  [:wh_location, :copula, :attested_nominal_roles],
+                  [:referent_binding, :location])
+                |> put_in([:target, :lexical_evidence], :noun_pos_attested)
+              end
+
             {:ok, ["what", "is", article, noun]}
             when article in ["a", "an"] ->
               make(si, :define_concept, :question, noun, "#{article} #{noun}",
@@ -67,17 +76,18 @@ defmodule Core.Semantic.ProvisionalInterpretation do
   defp containment_statement(%{sentence: text, experience_origin: :user_turn,
                                source: source} = si) when source in [:prod, :user] do
     with true <- Core.Semantic.AssertionBoundary.admissible?(text, :spatial_v1),
-         {:ok, [article, subject, "is", "in", det | description]} <- original_words(si, 7),
+         {:ok, words} <- original_words(si, 8),
+         {[article | subject_words], ["is", "in", det | description]} <-
+           Enum.split_while(words, &(&1 != "is")),
          true <- article in ~w(the a an) and det in ~w(the a an),
-         true <- length(description) in 1..2,
-         true <- LexicalWitness.attested_pos?(si, subject, "noun"),
-         true <- LexicalWitness.attested_pos?(si, List.last(description), "noun"),
-         true <- length(description) == 1 or
-                   LexicalWitness.attested_pos?(si, hd(description), "adjective") do
+         true <- nominal_description?(si, subject_words),
+         true <- nominal_description?(si, description) do
+      subject = Enum.join(subject_words, " ")
       subject_surface = article <> " " <> subject
       frame = make(si, :report_location, :statement, subject, subject_surface, nil,
         [:original_surface, :attested_nominal_roles, :copular_containment],
         [:referent_binding, :independent_verification])
+        |> put_in([:target, :lexical_evidence], :noun_pos_attested)
 
       Map.put(frame, :reported_location, %{
         subject: subject, subject_surface: subject_surface, relation: :in,
@@ -90,6 +100,13 @@ defmodule Core.Semantic.ProvisionalInterpretation do
     end
   end
   defp containment_statement(_), do: nil
+
+  defp nominal_description?(si, [noun]),
+    do: LexicalWitness.attested_pos?(si, noun, "noun")
+  defp nominal_description?(si, [modifier, noun]),
+    do: LexicalWitness.attested_pos?(si, modifier, "adjective") and
+      LexicalWitness.attested_pos?(si, noun, "noun")
+  defp nominal_description?(_, _), do: false
 
   # Recompose a *missing role*, not a lexical sense or an event. Three
   # independent layers must agree on the original utterance: a fingerprinted

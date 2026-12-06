@@ -41,7 +41,19 @@ defmodule Core.Response.SpatialDialogue do
           reply_from(local, :same_session_user_statement)
 
         is_binary(object) and object != "" ->
-          case recall_observation(head_noun(object)) do
+          # Prefer complete descriptive keys. Older first-person placement
+          # episodes may still use head keys, but cannot match a different
+          # descriptive object.
+          recalled = recall_observation(object) ||
+            recall_observation(head_noun(object))
+
+          case recalled do
+            %{report_schema: :bounded_containment_v1, object: ^object} = exact ->
+              reply_from(exact, :hippocampal_user_observation)
+
+            %{report_schema: :bounded_containment_v1} ->
+              nil
+
             %{object: named} = recalled when is_binary(named) ->
               if matches_name?(object, named),
                 do: reply_from(recalled, :hippocampal_user_observation),

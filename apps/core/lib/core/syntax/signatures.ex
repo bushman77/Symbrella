@@ -1775,7 +1775,7 @@ defmodule Core.Syntax.Signatures do
 
     with true <- is_binary(sentence) and byte_size(sentence) <= 180,
          true <- String.valid?(sentence),
-         true <- Regex.match?(~r/\A\s*is\s+(?:it|the\s+[\p{L}'-]+)\s+in\s+the\s+[\p{L}'-]+(?:\s+[\p{L}'-]+)?(?:\s+anymore)?\s*\??\s*\z/iu, sentence),
+         true <- Regex.match?(~r/\A\s*is\s+(?:it|the\s+[\p{L}'-]+(?:\s+[\p{L}'-]+)?)\s+in\s+the\s+[\p{L}'-]+(?:\s+[\p{L}'-]+)?(?:\s+anymore)?\s*\??\s*\z/iu, sentence),
          [%{word: "is"} = be | tail] <- nodes,
          true <- pos?(be, "auxiliary") or pos?(be, "verb"),
          {:ok, subject, subject_nodes, rest} <- polar_location_subject(tail),
@@ -1796,8 +1796,10 @@ defmodule Core.Syntax.Signatures do
       roles = if length(container_nodes) == 2,
         do: Map.put(roles, :location_modifier, hd(container_nodes).index), else: roles
       roles = if temporal, do: Map.put(roles, :temporal, temporal.index), else: roles
-      roles = if length(subject_nodes) == 2,
+      roles = if length(subject_nodes) >= 2,
         do: Map.put(roles, :subject_determiner, hd(subject_nodes).index), else: roles
+      roles = if length(subject_nodes) == 3,
+        do: Map.put(roles, :subject_modifier, Enum.at(subject_nodes, 1).index), else: roles
 
       features = %{auxiliary: if(pos?(be, "auxiliary"), do: [:pos_auxiliary], else: [:pos_verb]),
         subject: if(subject.word == "it", do: [:pos_pronoun], else: [:pos_noun]),
@@ -1806,8 +1808,10 @@ defmodule Core.Syntax.Signatures do
       features = if length(container_nodes) == 2,
         do: Map.put(features, :location_modifier, [:pos_adjective]), else: features
       features = if temporal, do: Map.put(features, :temporal, [:pos_adverb]), else: features
-      features = if length(subject_nodes) == 2,
+      features = if length(subject_nodes) >= 2,
         do: Map.put(features, :subject_determiner, [:pos_determiner]), else: features
+      features = if length(subject_nodes) == 3,
+        do: Map.put(features, :subject_modifier, [:pos_adjective]), else: features
 
       candidate = signature(:polar_containment_question, {0, List.last(nodes).index},
         roles, features, [:inverted_copula, :attested_subject, :prepositional_complement,
@@ -1823,6 +1827,12 @@ defmodule Core.Syntax.Signatures do
 
   defp polar_location_subject([%{word: "it"} = subject | rest]) do
     if pos?(subject, "pronoun"), do: {:ok, subject, [subject], rest}, else: :error
+  end
+
+  defp polar_location_subject([%{word: "the"} = det, modifier, subject,
+         %{word: "in"} = relation | rest]) do
+    if pos?(det, "determiner") and pos?(modifier, "adjective") and pos?(subject, "noun"),
+      do: {:ok, subject, [det, modifier, subject], [relation | rest]}, else: :error
   end
 
   defp polar_location_subject([%{word: "the"} = det, subject | rest]) do

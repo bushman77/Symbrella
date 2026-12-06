@@ -69,6 +69,15 @@ defmodule Core.Response.SemanticStrategy do
 
             reply =
               case {comparison.status, comparison.temporal_scope, prior} do
+                {:inferred_containment, _, _} ->
+                  proof = comparison.derived_location
+                  premises = Enum.map_join(proof.premises, "; ", fn link ->
+                    "#{link.subject_surface} is in #{link.container}"
+                  end)
+                  "From your latest reports (#{premises}), I infer that " <>
+                    "#{proof.subject_surface} is also in #{proof.container}, " <>
+                    "assuming those reports describe the same current arrangement."
+
                 {:matches_latest_report, _, _} ->
                   "According to your latest report, #{latest}."
 
@@ -84,10 +93,15 @@ defmodule Core.Response.SemanticStrategy do
                     "Your latest report says #{latest}." <> clarification
 
                 _ ->
-                  "Your latest report says #{latest}, not #{comparison.requested_container}."
+                  "Your latest report says #{latest}. I cannot establish whether " <>
+                    "#{current.subject_surface} is also in #{comparison.requested_container} " <>
+                    "from the retrieved reports."
               end
 
-            {:ok, reply, %{status: :symbolic_realized, provenance: :speaker_report,
+            provenance = if comparison.status == :inferred_containment,
+              do: :derived_from_speaker_reports, else: :speaker_report
+
+            {:ok, reply, %{status: :symbolic_realized, provenance: provenance,
               source_episode_id: current.source_episode_id,
               location_comparison: comparison, factual_claims?: false,
               semantic_verified?: false, llm_called?: false}}
