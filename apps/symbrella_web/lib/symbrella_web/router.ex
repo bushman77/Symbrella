@@ -13,6 +13,17 @@ defmodule SymbrellaWeb.Router do
     plug :put_secure_browser_headers
   end
 
+  pipeline :camera_preview do
+    plug :fetch_session
+    plug SymbrellaWeb.Plugs.WebAuth
+    plug :put_secure_browser_headers
+  end
+
+  scope "/", SymbrellaWeb do
+    pipe_through :camera_preview
+    get "/camera/preview.jpg", CameraPreviewController, :show
+  end
+
   pipeline :api do
     plug :accepts, ["json"]
   end

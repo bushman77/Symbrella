@@ -52,6 +52,7 @@ defmodule SymbrellaWeb.HomeLive do
      socket
      |> assign(
        page_title: "Chat",
+       camera_preview?: Brain.Camera.preview_enabled?(),
        draft: "",
        bot_typing: false,
        pending_task: nil,

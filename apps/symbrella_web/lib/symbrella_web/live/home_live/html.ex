@@ -155,13 +155,17 @@ defmodule SymbrellaWeb.ChatLive.HTML do
   attr :explain_payload, :map, default: %{}
   attr :flash, :map, default: %{}
   attr :current_scope, :map, default: nil
+  attr :camera_preview?, :boolean, default: false
 
   def chat(assigns) do
     ~H"""
     <Layouts.app flash={@flash} current_scope={@current_scope}>
       <div
         id="chat-root"
-        class="relative h-[100svh] min-h-[100svh] bg-[var(--color-bg)] text-[var(--color-text)]"
+        class={[
+          "relative h-[100svh] min-h-[100svh] bg-[var(--color-bg)] text-[var(--color-text)]",
+          @camera_preview? && "[--camera-offset:28svh] md:[--camera-offset:0px]"
+        ]}
       >
         <!-- FIXED HEADER -->
         <header
@@ -175,12 +179,30 @@ defmodule SymbrellaWeb.ChatLive.HTML do
           </div>
         </header>
 
+        <aside
+          :if={@camera_preview?}
+          id="chat-camera-preview"
+          phx-hook="CameraPreview"
+          phx-update="ignore"
+          class="absolute left-0 right-0 flex h-[28svh] flex-col border-b border-slate-800/60 bg-[var(--color-panel)] p-3 md:right-auto md:h-auto md:w-[40%] md:border-b-0 md:border-r"
+          style="top: var(--hdr,56px); bottom: var(--ftr,72px);"
+        >
+          <h2 class="mb-2 text-sm font-semibold">Camera</h2>
+          <div class="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden rounded-xl bg-black">
+            <img id="chat-camera-image" alt="Live camera feed" class="hidden h-full w-full object-contain" />
+            <p id="chat-camera-status" class="absolute px-3 text-center text-sm text-white/75">Waiting for camera…</p>
+          </div>
+        </aside>
+
         <!-- MESSAGES -->
         <section
           id="messages"
           phx-hook="ScrollOnEvent"
-          class="absolute left-0 right-0 overflow-y-auto scroll-smooth"
-          style="top: var(--hdr,56px); bottom: var(--ftr,72px);"
+          class={[
+            "absolute left-0 right-0 overflow-y-auto scroll-smooth",
+            @camera_preview? && "md:left-[40%]"
+          ]}
+          style="top: calc(var(--hdr,56px) + var(--camera-offset,0px)); bottom: var(--ftr,72px);"
         >
           <div class="mx-auto max-w-4xl w-full px-3 sm:px-4 py-4">
             <div id="message-list" phx-update="stream" class="space-y-3">
@@ -205,7 +227,10 @@ defmodule SymbrellaWeb.ChatLive.HTML do
         <footer
           id="chat-composer"
           phx-hook="FooterSizer"
-          class="fixed bottom-0 left-0 right-0 z-30 border-t border-slate-800/60 bg-[var(--color-bg)]/95 backdrop-blur"
+          class={[
+            "fixed bottom-0 left-0 right-0 z-30 border-t border-slate-800/60 bg-[var(--color-bg)]/95 backdrop-blur",
+            @camera_preview? && "md:left-[40%]"
+          ]}
         >
           <div class="mx-auto max-w-4xl w-full px-3 sm:px-4 pt-2 pb-3">
             <form id="chat-form" phx-submit="send" class="flex items-end gap-2">

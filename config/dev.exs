@@ -73,6 +73,7 @@ camera_url =
 
 config :brain, Brain.Camera,
   enabled?: camera_url != "",
+  preview?: camera_url != "" and System.get_env("SYMBRELLA_CAMERA_PREVIEW") in ["1", "true", "yes"],
   ffmpeg: "ffmpeg",
   source: {:mjpeg_url, camera_url},
   input_format: "mjpeg",

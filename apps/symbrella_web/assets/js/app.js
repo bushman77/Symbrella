@@ -11,6 +11,63 @@ import { ChatInput } from "./hooks/chat"
 const Hooks = {}
 Hooks.ChatInput = ChatInput
 
+// One bounded same-origin request at a time. No direct phone connection.
+Hooks.CameraPreview = {
+  mounted() {
+    this.image = this.el.querySelector("#chat-camera-image")
+    this.status = this.el.querySelector("#chat-camera-status")
+    this.active = true
+    this.refresh = async () => {
+      if (!this.active) return
+      if (document.hidden) {
+        this.clearFrame("Waiting for camera…")
+        this.timer = setTimeout(this.refresh, 1000)
+        return
+      }
+      this.request = new AbortController()
+      const timeout = setTimeout(() => this.request.abort(), 3000)
+      try {
+        const response = await fetch("/camera/preview.jpg", {
+          cache: "no-store", credentials: "same-origin", signal: this.request.signal
+        })
+        if (!response.ok || !response.headers.get("content-type")?.startsWith("image/jpeg")) {
+          this.clearFrame(response.status === 401 || response.status === 403 ? "Camera access unavailable" : "Waiting for camera…")
+        } else {
+          const blob = await response.blob()
+          if (this.active) {
+            const previous = this.frameUrl
+            this.frameUrl = URL.createObjectURL(blob)
+            this.image.src = this.frameUrl
+            this.image.classList.remove("hidden")
+            this.status.classList.add("hidden")
+            if (previous) URL.revokeObjectURL(previous)
+          }
+        }
+      } catch (_) {
+        if (this.active) this.clearFrame("Waiting for camera…")
+      } finally {
+        clearTimeout(timeout)
+        if (this.active) this.timer = setTimeout(this.refresh, 200)
+      }
+    }
+    this.refresh()
+  },
+  clearFrame(message) {
+    this.image.removeAttribute("src")
+    this.image.classList.add("hidden")
+    this.status.textContent = message
+    this.status.classList.remove("hidden")
+    if (this.frameUrl) URL.revokeObjectURL(this.frameUrl)
+    this.frameUrl = null
+  },
+  destroyed() {
+    this.active = false
+    clearTimeout(this.timer)
+    this.request?.abort()
+    this.clearFrame("Waiting for camera…")
+  }
+}
+
 const setTheme = (theme) => {
   if (theme === "system") {
     localStorage.removeItem("phx:theme")
