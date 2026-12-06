@@ -38,3 +38,7 @@ stimulus protocol to avoid missing cues. Run status can be inspected in IEx
 with Brain.Experiment.Runner.status(). P-067 preview-specific changes are not
 included. Local compilation and runtime verification pending. Roll back by
 reverting P-068 commit; no persistent schema changes.
+
+Colour evidence: summaries/export also include mean RGB channels and 12 hue bins
+(fractions of the frame, as reported by the existing OpenCV adapter). Missing
+measurements are excluded rather than replaced by zeros.

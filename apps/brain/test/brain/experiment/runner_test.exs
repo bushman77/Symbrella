@@ -24,10 +24,14 @@ defmodule Brain.Experiment.RunnerTest do
   test "projection is numerical and statistics do not mix methods or nil comparisons" do
     f = %{kind: :visual_features, source: :camera, observed_at_ms: 100,
       analyzed_at_ms: 200, frame_id: 1, method: :opencv_v1, mean_luminance: 0.5,
-      frame_path: "private.jpg", image: <<1, 2, 3>>, change_fraction: nil}
+      frame_path: "private.jpg", image: <<1, 2, 3>>, change_fraction: nil,
+      sensory_metrics: %{mean_rgb: %{red: 0.7}, hue_histogram: List.duplicate(0.02, 12)}}
     row = Report.project(f)
     refute Map.has_key?(row, :frame_path)
     refute Map.has_key?(row, :image)
+    assert row.mean_red == 0.7
+    assert row.hue_0 == 0.02
+    assert row.hue_11 == 0.02
     rows = [Map.put(row, :phase, :baseline),
       %{Map.put(row, :phase, :baseline) | luminance: 0.7, change_fraction: 0.2},
       %{Map.put(row, :phase, :baseline) | method: :grayscale_8x8, luminance: 1.0}]

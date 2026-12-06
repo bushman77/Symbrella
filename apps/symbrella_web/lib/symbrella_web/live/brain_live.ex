@@ -114,7 +114,8 @@ defmodule SymbrellaWeb.BrainLive do
     ~H"""
     <Layouts.app flash={@flash} current_scope={assigns[:current_scope]}>
       <div id="brain-report-root">
-        <SymbrellaWeb.Components.Brain.ExperimentPanel.panel run={@experiment_run} error={@experiment_error} />
+        <SymbrellaWeb.Components.Brain.ExperimentPanel.panel
+          run={assigns[:experiment_run] || %{stage: :idle}} error={assigns[:experiment_error]} />
         {BrainHTML.brain(assigns)}
 
         <section id="brain-visual-telemetry"
@@ -308,6 +309,9 @@ defmodule SymbrellaWeb.BrainLive do
   def handle_event("experiment-start", %{"experiment" => %{"protocol" => id}}, socket) do
     experiment_reply(socket, Brain.Experiment.Runner.start(id))
   end
+
+  def handle_event("experiment-start", _, socket),
+    do: experiment_reply(socket, {:error, :unknown_protocol})
 
   def handle_event("experiment-pause", _, socket),
     do: experiment_reply(socket, Brain.Experiment.Runner.pause())

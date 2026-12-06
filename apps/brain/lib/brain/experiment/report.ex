@@ -2,7 +2,9 @@ defmodule Brain.Experiment.Report do
   @moduledoc "Bounded scalar measurements and descriptive phase summaries."
 
   @metrics [:luminance, :contrast, :edge_density, :saturation, :change_fraction,
-    :top_left, :top_right, :bottom_left, :bottom_right]
+    :top_left, :top_right, :bottom_left, :bottom_right, :mean_red, :mean_green, :mean_blue,
+    :hue_0, :hue_1, :hue_2, :hue_3, :hue_4, :hue_5, :hue_6, :hue_7, :hue_8, :hue_9, :hue_10, :hue_11]
+  @hue_keys [:hue_0, :hue_1, :hue_2, :hue_3, :hue_4, :hue_5, :hue_6, :hue_7, :hue_8, :hue_9, :hue_10, :hue_11]
 
   def metrics, do: @metrics
 
@@ -12,12 +14,20 @@ defmodule Brain.Experiment.Report do
            is_integer(frame) and method in [:opencv_v1, :grayscale_8x8] do
     m = f[:sensory_metrics] || %{}
     q = f[:quadrants] || %{}
+    rgb = m[:mean_rgb] || %{}
+    hue = case m[:hue_histogram] do
+      values when is_list(values) and length(values) == 12 ->
+        Map.new(Enum.zip(@hue_keys, values), fn {key, value} -> {key, fraction(value)} end)
+      _ -> Map.new(@hue_keys, &{&1, nil})
+    end
     %{observed_at_ms: observed, analyzed_at_ms: analyzed, frame_id: frame, method: method,
       luminance: fraction(f[:mean_luminance]), contrast: fraction(m[:contrast]),
       edge_density: fraction(m[:edge_density]), saturation: fraction(m[:mean_saturation]),
       change_fraction: fraction(f[:change_fraction]), top_left: fraction(q[:top_left]),
       top_right: fraction(q[:top_right]), bottom_left: fraction(q[:bottom_left]),
-      bottom_right: fraction(q[:bottom_right])}
+      bottom_right: fraction(q[:bottom_right]), mean_red: fraction(rgb[:red]),
+      mean_green: fraction(rgb[:green]), mean_blue: fraction(rgb[:blue])}
+    |> Map.merge(hue)
   end
   def project(_), do: nil
 
