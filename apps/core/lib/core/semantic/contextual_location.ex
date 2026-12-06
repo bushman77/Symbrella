@@ -134,6 +134,102 @@ defmodule Core.Semantic.ContextualLocation do
 
   def recall(_), do: nil
 
+  @doc """
+  Produce a single, turn-bound conversational subject, not a factual identity.
+  Explicit location questions may establish a referent even without a retrieved
+  location. Only the existing admitted comprehension frame may carry it onward.
+  """
+  def attach_referential_focus(si, context, opts) do
+    with true <- enabled?(opts),
+         %{experience_origin: :user_turn, source: source, session_id: session,
+           sentence: sentence} <- si,
+         true <- source in [:prod, :user] and valid_session?(session),
+         owner when is_binary(owner) <- memory_owner(),
+         digest when is_binary(digest) <- Map.get(context, :turn_sha256),
+         true <- is_binary(sentence) and digest == digest_text(sentence),
+         {noun, basis} <- focus_subject(si, context),
+         true <- is_binary(noun) and Regex.match?(@word, noun),
+         true <- consistent_focus?(context, noun) do
+      focus = %{
+        subject: noun, subject_surface: "the " <> noun,
+        basis: basis, scope: :same_session, owner_sha256: digest_text(owner),
+        turn_sha256: digest, factual_authority?: false,
+        verification: :conversation_context_only
+      }
+
+      report =
+        Map.get(context, :reported_location) ||
+          get_in(context, [:location_comparison, :latest_report])
+
+      focus = if is_map(report), do: Map.merge(focus,
+        Map.take(report, [:source_episode_id, :source_turn_sha256])), else: focus
+
+      Map.put(context, :referential_focus, focus)
+    else
+      _ -> Map.put(context, :referential_focus, nil)
+    end
+  end
+
+  defp focus_subject(si, context) do
+    case ProvisionalInterpretation.verified(si) do
+      {:ok, %{operation: :report_location, target: %{lemma: noun},
+              reported_location: report}} ->
+        if Map.get(context, :reported_location) == report,
+          do: {noun, :reported_location}, else: nil
+
+      _ ->
+        case explicit_where_subject(si) do
+          noun when is_binary(noun) -> {noun, :explicit_location_question}
+          _ ->
+            case verified_polar_question(si) do
+              %{subject_surface: "the " <> noun} -> {noun, :explicit_location_question}
+              %{subject_surface: "it"} ->
+                case Map.get(context, :location_comparison) do
+                  %{subject: noun, binding: :admitted_location_focus,
+                    factual_authority?: false} ->
+                    {noun, :contextual_location_comparison}
+                  _ -> nil
+                end
+              _ -> nil
+            end
+        end
+    end
+  end
+
+  # Revalidate the whole explicit subject independently of the availability
+  # of a location report or of the broader sentence-meaning composer.
+  defp explicit_where_subject(%{sentence: sentence} = si) when is_binary(sentence) do
+    with true <- byte_size(sentence) <= 180 and String.valid?(sentence),
+         [_, noun] <- Regex.run(~r/\A\s*where\s+is\s+the\s+([\p{L}][\p{L}\p{M}'-]{0,39})\s*\??\s*\z/iu, sentence),
+         noun <- String.downcase(noun),
+         [%{index: 0, word: "where"}, %{index: 1, word: "is"},
+          %{index: 2, word: "the"}, %{index: 3, word: ^noun}] <-
+           Core.Syntax.Signatures.chart_nodes(si),
+         true <- Core.Semantic.LexicalWitness.attested_pos?(si, noun, "noun") do
+      noun
+    else
+      _ -> nil
+    end
+  end
+
+  defp explicit_where_subject(_), do: nil
+
+  # Two different evidence-bearing subjects are a conflict, not a license to
+  # guess. Containers are landmarks, never additional antecedent candidates.
+  defp consistent_focus?(context, noun) do
+    subjects = [
+      get_in(context, [:reported_location, :subject]),
+      get_in(context, [:location_comparison, :subject]),
+      get_in(context, [:provisional_interpretation, :target, :lemma])
+    ]
+    |> Enum.reject(&is_nil/1)
+    |> Enum.uniq()
+
+    Enum.all?(subjects, &(&1 == noun))
+  end
+
+  defp digest_text(text), do: :crypto.hash(:sha256, text) |> Base.encode16(case: :lower)
+
   @doc "Build evidence for a polar question before canonical WM admission."
   def compare_context(si, context, opts) do
     with true <- enabled?(opts),
@@ -194,14 +290,22 @@ defmodule Core.Semantic.ContextualLocation do
     if Regex.match?(@word, noun), do: {:ok, noun, :explicit_subject}, else: :error
   end
 
-  defp bind_question_subject(%{subject_surface: "it"}, si, session) do
-    # Only the immediately preceding admitted same-session frame may bind it.
-    # Raw caller-supplied context and generic topic strings are insufficient.
-    with %{reported_location: %{subject: noun, relation: :in,
-             source: :speaker_report, factual_authority?: false}} = previous <-
-           Map.get(si, :wm_context),
-         ^previous <- Core.Brain.WM.Comprehension.admitted_context(session),
-         true <- is_binary(noun) and Regex.match?(@word, noun) do
+  defp bind_question_subject(%{subject_surface: "it"}, _si, session) do
+    # Read the authoritative preceding frame directly. The copied SI context
+    # may be absent or stale after intermediate semantic stages. Never bind
+    # from a caller-supplied topic or from another session's memory.
+    with owner when is_binary(owner) <- memory_owner(),
+         %{turn_sha256: digest, referential_focus: %{
+           subject: noun, subject_surface: surface, turn_sha256: digest,
+           scope: :same_session, owner_sha256: owner_digest,
+           basis: basis, factual_authority?: false,
+           verification: :conversation_context_only}} = previous <-
+           Core.Brain.WM.Comprehension.admitted_context(session),
+         true <- owner_digest == digest_text(owner),
+         true <- basis in [:reported_location, :explicit_location_question,
+           :contextual_location_comparison],
+         true <- is_binary(noun) and Regex.match?(@word, noun) and surface == "the " <> noun,
+         true <- consistent_focus?(previous, noun) do
       {:ok, noun, :admitted_location_focus}
     else
       _ -> :error

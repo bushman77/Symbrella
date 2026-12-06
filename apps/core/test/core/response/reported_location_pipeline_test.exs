@@ -80,6 +80,8 @@ defmodule Core.Response.ReportedLocationPipelineTest do
     on_exit(fn -> Brain.defocus(Comprehension.frame_id(other)) end)
     isolated = turn("Where is the coin?", other)
     refute isolated.wm_context.reported_location
+    assert %{subject: "coin", basis: :explicit_location_question, factual_authority?: false} =
+      isolated.wm_context.referential_focus
     refute isolated.response_text =~ "in a jar"
     forged = %{isolated | wm_context: report.wm_context}
     refute match?(%{realizer: :reported_location}, SemanticStrategy.select(forged))
@@ -155,7 +157,16 @@ defmodule Core.Response.ReportedLocationPipelineTest do
 
     turn("The coin is in the blue box.", sid, true)
     turn("The coin is in the red drawer.", sid, true)
-    turn("Where is the coin?", sid)
+    # Reproduce the browser sequence: durable reports in one session,
+    # then a new conversation starts with a location query and a pronoun.
+    Brain.defocus(Comprehension.frame_id(sid))
+    sid = sid <> "-browser"
+    on_exit(fn -> Brain.defocus(Comprehension.frame_id(sid)) end)
+    recalled = turn("Where is the coin?", sid)
+    assert %{subject: "coin", basis: :explicit_location_question,
+             source_episode_id: source_id, factual_authority?: false} =
+      recalled.wm_context.referential_focus
+    assert is_integer(source_id)
 
     result = turn("is it in the blue drawer anymore", sid)
     assert Enum.any?(result.sentence_signatures, &(&1.id == :polar_containment_question))
@@ -186,6 +197,25 @@ defmodule Core.Response.ReportedLocationPipelineTest do
     historical = turn("Is the coin in the blue box anymore?", sid)
     assert historical.wm_context.location_comparison.prior_requested_report.container == "the blue box"
     assert historical.wm_context.location_comparison.status == :different_from_latest_report
+    assert %{subject: "coin", basis: :explicit_location_question} =
+      historical.wm_context.referential_focus
+
+    # Comparisons have no reported_location, yet retain a scoped referent.
+    assert historical.wm_context.reported_location == nil
+    followup = turn("is it in the red drawer", sid)
+    assert %{subject: "coin", binding: :admitted_location_focus,
+             status: :matches_latest_report} = followup.wm_context.location_comparison
+    assert %{subject: "coin", basis: :contextual_location_comparison} =
+      followup.wm_context.referential_focus
+
+    repeat = turn("is it in the blue box anymore", sid)
+    assert repeat.wm_context.location_comparison.prior_requested_report.container == "the blue box"
+
+    # An unsupported multi-subject turn cannot silently preserve old focus.
+    ambiguous = turn("Where is the coin and the box?", sid)
+    assert ambiguous.wm_context.referential_focus == nil
+    denied = turn("is it in the red drawer", sid)
+    refute Map.has_key?(denied.wm_context, :location_comparison)
 
     fresh = sid <> "-no-focus"
     on_exit(fn -> Brain.defocus(Comprehension.frame_id(fresh)) end)
