@@ -17,7 +17,7 @@ defmodule Brain.MixProject do
 
   def application do
     [
-      extra_applications: [:logger]
+      extra_applications: [:logger, :crypto]
       # note: no :mod here; Symbrella supervises Brain
     ]
   end

@@ -129,6 +129,8 @@ defmodule Brain.Camera.ObservationBridge do
       confidence: nil,
       frame_path: map_get(frame, :path, nil),
       frame: frame,
+      frame_id: map_get(frame, :frame_id, nil),
+      frame_sha256: map_get(frame, :sha256, nil),
       observed_at_ms: observed_at_ms,
       size_bytes: size_bytes,
       duration_ms: map_get(frame, :duration_ms, map_get(measurements, :duration_ms, nil)),

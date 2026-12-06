@@ -82,6 +82,14 @@ config :brain, Brain.Camera,
   timeout_ms: 11_000,
   loglevel: "warning"
 
+# OpenCV is opt-in; existing FFmpeg sampler remains the default.
+config :brain, Brain.Visual.Cortex,
+  sampler:
+    if(System.get_env("SYMBRELLA_VISION_OPENCV") in ["1", "true", "yes"],
+      do: Brain.Visual.OpenCVAdapter,
+      else: Brain.Visual.LumaSampler
+    )
+
 config :brain, Brain.MoodCore,
   clock: :cycle,
   half_life_ms: %{da: 30_000, "5ht": 60_000, glu: 90_000, ne: 45_000},

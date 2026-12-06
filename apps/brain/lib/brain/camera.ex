@@ -102,10 +102,24 @@ defmodule Brain.Camera do
 
     case build_ffmpeg_args(state) do
       {:ok, args} ->
-        {output, status} = run_capture_command(state.ffmpeg, args, state.timeout_ms)
-        duration_ms = System.monotonic_time(:millisecond) - started_at
+        temporary = state.output_path <> ".#{System.unique_integer([:positive, :monotonic])}.jpg"
 
-        handle_capture_result(state, status, output, duration_ms)
+        try do
+          args = List.replace_at(args, -1, temporary)
+          {output, status} = run_capture_command(state.ffmpeg, args, state.timeout_ms)
+          duration_ms = System.monotonic_time(:millisecond) - started_at
+
+          if status == 0 do
+            case publish_capture(temporary, state.output_path) do
+              {:ok, digest} -> handle_capture_result(state, 0, output, duration_ms, digest)
+              {:error, reason} -> handle_capture_error(state, reason, output, duration_ms)
+            end
+          else
+            handle_capture_result(state, status, output, duration_ms, nil)
+          end
+        after
+          File.rm(temporary)
+        end
 
       {:error, reason} ->
         duration_ms = System.monotonic_time(:millisecond) - started_at
@@ -113,10 +127,26 @@ defmodule Brain.Camera do
     end
   end
 
-  defp handle_capture_result(state, 0, output, duration_ms) do
+  # Never publish an old JPEG after a failed capture.
+  defp publish_capture(temporary, destination) do
+    with {:ok, %File.Stat{size: size}} when size > 0 and size <= 8_388_608 <- File.stat(temporary),
+         {:ok, bytes} when byte_size(bytes) == size <- File.read(temporary),
+         :ok <- File.rename(temporary, destination) do
+      {:ok, Base.encode16(:crypto.hash(:sha256, bytes), case: :lower)}
+    else
+      {:error, reason} -> {:error, {:publish_capture, reason}}
+      _ -> {:error, :invalid_capture_size}
+    end
+  end
+
+  defp handle_capture_result(state, 0, output, duration_ms, digest) do
     case File.stat(state.output_path) do
       {:ok, %File.Stat{size: size}} when size > 0 ->
-        frame = frame_metadata(state, size, duration_ms)
+        frame =
+          frame_metadata(state, size, duration_ms)
+          |> Map.put(:frame_id, System.unique_integer([:positive, :monotonic]))
+          |> Map.put(:sha256, digest)
+          |> Map.put(:dimensions_status, :configured)
 
         emit(
           [:brain, :camera, :frame],
@@ -145,11 +175,11 @@ defmodule Brain.Camera do
     end
   end
 
-  defp handle_capture_result(state, 124, output, duration_ms) do
+  defp handle_capture_result(state, 124, output, duration_ms, _digest) do
     handle_capture_error(state, :timeout, output, duration_ms)
   end
 
-  defp handle_capture_result(state, status, output, duration_ms) do
+  defp handle_capture_result(state, status, output, duration_ms, _digest) do
     handle_capture_error(state, {:ffmpeg_exit, status}, output, duration_ms)
   end
 
