@@ -119,9 +119,21 @@ defmodule Core.Response.ReportedLocationPipelineTest do
       result.wm_context.reported_location
     assert result.wm_context.provisional_interpretation.referent_status == :candidate_owner_recollection
     refute :location in result.wm_context.provisional_interpretation.missing
-    assert result.response_text == "You previously said the coin is in the blue box."
+    # The existing SpatialDialogue response path precedes SemanticStrategy
+    # for explicit where-questions. Verify its provenance separately from
+    # the admitted cognitive frame and the independently authorized plan.
+    assert result.response_text == "According to what you told me, the coin is in the blue box."
+    assert %{response_source: :symbolic_conversation,
+             memory_source: :hippocampal_user_observation,
+             retrieval_found?: true} = result.response_meta
+    assert %{operation: :answer_location, status: :eligible,
+             report: %{source_episode_id: ^episode_id, factual_authority?: false}} =
+      plan = SemanticStrategy.select(result)
+    assert {:ok, "You previously said the coin is in the blue box.",
+             :symbolic_generation, reflection} =
+      SemanticStrategy.realize(plan, result.sentence, %{risk_bucket: :low}, %{action: :answer}, result)
     assert %{strategy_operation: :answer_location, source_episode_id: ^episode_id,
-             factual_claims?: false, llm_called?: false} = result.response_meta.response_reflection
+             factual_claims?: false, llm_called?: false} = reflection
 
     repeat = turn("Where is the coin?", other)
     assert repeat.response_text == result.response_text
@@ -137,7 +149,7 @@ defmodule Core.Response.ReportedLocationPipelineTest do
 
   test "polar containment questions compare ordered reports and bind admitted focus", %{session: sid} do
     for {word, pos} <- [{"coin", "noun"}, {"box", "noun"}, {"drawer", "noun"},
-      {"blue", "adjective"}, {"red", "adjective"}, {"is", "auxiliary"},
+      {"blue", "adjective"}, {"red", "adjective"}, {"is", "verb"},
       {"it", "pronoun"}, {"in", "preposition"}, {"the", "determiner"},
       {"anymore", "adverb"}], do: seed(word, pos)
 
