@@ -14,6 +14,10 @@ defmodule SymbrellaWeb.BrainReportCopyTest do
     def self_model_snapshot, do: %{uncertainty: 0.2}
     def self_portrait_snapshot, do: %{source: :test}
     def wm_snapshot, do: {:ok, %{wm: ["active memory"]}}
+    def region_snapshot(:hippocampus), do: %{last_relevance_shadow: %{
+      mode: :shadow_only, status: :compared, live_influence: :not_applied,
+      candidates: [%{legacy_score: 0.01, proposed_score: 0.8}]
+    }}
     def region_snapshot(_), do: %{lifg: :active}
     def region_status(_), do: %{status: :up}
     def all_region_status, do: %{lifg: %{status: :up}}
@@ -240,6 +244,15 @@ defmodule SymbrellaWeb.BrainReportCopyTest do
     assert report =~ "salience: 1.0"
     assert report =~ "wm_admission: :admitted"
     assert report =~ "conversation_context_only"
+  end
+
+  test "native hippocampus report includes the captured ranking comparison" do
+    report = SymbrellaWeb.BrainReport.generate(:hippocampus, runtime: TestRuntime)
+
+    assert report =~ "===== Hippocampal relevance ranking shadow ====="
+    assert report =~ "live_influence: :not_applied"
+    assert report =~ "legacy_score: 0.01"
+    assert report =~ "proposed_score: 0.8"
   end
 
   test "native exporter reads the source blackboard data, not the visible HTML filter" do

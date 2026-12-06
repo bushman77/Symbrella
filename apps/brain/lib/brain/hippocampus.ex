@@ -584,7 +584,31 @@ defmodule Brain.Hippocampus do
     # reads :winners, while SemanticInput typically carries :tokens instead.
     # Using the SI here silently produced an empty cue set and zero matches.
     cues = Map.get(opts, :cues) || si
-    {results, _meas, _meta} = do_recall(cues, state, opts)
+    # P-046 observes ranking only. Session scoping applies to both diagnostic
+    # rankings, without widening or narrowing the existing live recall path.
+    shadow_enabled = Map.get(state.opts, :relevance_shadow_enabled, true) == true
+    shadow_opts =
+      opts
+      |> Map.put(:relevance_shadow, shadow_enabled)
+      |> Map.put(:relevance_shadow_session, Map.get(si, :session_id))
+      |> Map.put(:relevance_shadow_weight, Map.get(state.opts, :relevance_shadow_weight, 0.85))
+
+    {results, _meas, meta} = do_recall(cues, state, shadow_opts)
+
+    receipt =
+      cond do
+        not shadow_enabled ->
+          %{version: 1, mode: :shadow_only, live_influence: :not_applied, status: :disabled}
+
+        true ->
+          Map.get(meta, :relevance_shadow, %{
+            version: 1, mode: :shadow_only, live_influence: :not_applied, status: :backend_not_observed
+          })
+      end
+
+    # Keep only the latest bounded comparison for the Brain report. Never
+    # attach the proposed candidates to SI or Working Memory.
+    state = Map.put(state, :last_relevance_shadow, receipt)
 
     episodes =
       results
@@ -1012,7 +1036,10 @@ defmodule Brain.Hippocampus do
             half_life_ms: half_life_ms,
             min_jaccard: min_jaccard,
             scope: scope,
-            ignore_head: ignore_head
+            ignore_head: ignore_head,
+            relevance_shadow: Map.get(opts, :relevance_shadow, false),
+            relevance_shadow_session: Map.get(opts, :relevance_shadow_session),
+            relevance_shadow_weight: Map.get(opts, :relevance_shadow_weight, 0.85)
           )
 
         db_results =
@@ -1062,7 +1089,10 @@ defmodule Brain.Hippocampus do
             half_life_ms: half_life_ms,
             min_jaccard: min_jaccard,
             scope: scope,
-            ignore_head: ignore_head
+            ignore_head: ignore_head,
+            relevance_shadow: Map.get(opts, :relevance_shadow, false),
+            relevance_shadow_session: Map.get(opts, :relevance_shadow_session),
+            relevance_shadow_weight: Map.get(opts, :relevance_shadow_weight, 0.85)
           )
 
         {results, meas, Map.merge(base_meta, dbg_meta)}
@@ -1199,12 +1229,15 @@ defmodule Brain.Hippocampus do
       window: [],
       last: nil,
       last_at: nil,
+      last_relevance_shadow: %{version: 1, mode: :shadow_only, status: :not_observed, live_influence: :not_applied},
       opts: %{
         window_keep: defaults.window_keep,
         half_life_ms: defaults.half_life_ms,
         recall_limit: defaults.recall_limit,
         min_jaccard: defaults.min_jaccard,
-        recall_source: defaults.recall_source
+        recall_source: defaults.recall_source,
+        relevance_shadow_enabled: true,
+        relevance_shadow_weight: 0.85
       }
     }
   end

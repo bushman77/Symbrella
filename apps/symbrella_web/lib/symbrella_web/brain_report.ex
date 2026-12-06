@@ -37,6 +37,7 @@ defmodule SymbrellaWeb.BrainReport do
       |> List.wrap()
 
     wm_snapshot = runtime.wm_snapshot()
+    region_snapshot = runtime.region_snapshot(region)
 
     sections = [
       {"Selected region", region},
@@ -47,7 +48,8 @@ defmodule SymbrellaWeb.BrainReport do
       {"Self-portrait", runtime.self_portrait_snapshot()},
       {"Working memory", wm_snapshot},
       {"Conversational attention", conversational_attention(wm_snapshot)},
-      {"Selected region snapshot", runtime.region_snapshot(region)},
+      {"Selected region snapshot", region_snapshot},
+      {"Hippocampal relevance ranking shadow", relevance_shadow(region, region_snapshot)},
       {"Selected region process status", runtime.region_status(region)},
       {"All region process statuses", runtime.all_region_status()},
       {"Read-only Colony cognition (not neuron activation)", SocialCognition.latest(blackboard)},
@@ -69,6 +71,12 @@ defmodule SymbrellaWeb.BrainReport do
     ]
     |> Enum.join("\n")
   end
+  # The comparison is captured during attachment, not recalculated at export.
+  # Only the selected hippocampal snapshot is inspected; no extra runtime read.
+  defp relevance_shadow(:hippocampus, %{last_relevance_shadow: %{} = receipt}), do: receipt
+  defp relevance_shadow(:hippocampus, _), do: %{status: :not_observed}
+  defp relevance_shadow(_, _), do: %{status: :select_hippocampus}
+
   # Same session-bound WM comprehension data used by the live Brain panel.
   # Not independent proof of an external fact or a global attention setting.
   defp conversational_attention({:ok, %{wm: items}}) when is_list(items) do
