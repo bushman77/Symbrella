@@ -94,6 +94,82 @@ defmodule Core.LIFG.RelationalFeedbackTest do
     assert out.atl_slate == si.atl_slate
   end
 
+  defp span_question(target) do
+    words = ["what", "does"] ++ String.split(target) ++ ["mean"]
+    last = length(words) - 1
+    old = "mean|proper_noun|1"
+    new = "mean|verb|1"
+    choices = [%{token_index: last, id: old, pos: "proper_noun",
+      lemma: "mean", score: 0.8, candidate_probs: %{old => 0.8, new => 0.2}}]
+
+    %SemanticInput{
+      sentence: Enum.join(words, " ") <> "?", source: :test, intent: :define,
+      tokens: Enum.with_index(words) |> Enum.map(fn {word, index} ->
+        %{index: index, phrase: word, n: 1}
+      end),
+      active_cells: [
+        %{norm: "mean", pos: "proper_noun", id: old},
+        %{norm: "mean", pos: "verb", id: new}
+      ],
+      mwe_lexicon: [%{source: :db_lexicon, phrase: target, span: {2, last - 1},
+        size: last - 2, senses: [%{id: target <> "|verb|1", pos: "verb"}]}],
+      sense_candidates: %{last => [
+        %{id: old, lemma: "mean", pos: "proper_noun", definition: "A software stack."},
+        %{id: new, lemma: "mean", pos: "verb", definition: "To signify."}
+      ]},
+      lifg_choices: choices, semantic_choices: choices
+    }
+    |> Core.Syntax.Signatures.attach()
+    |> Core.Syntax.RoleCompetition.attach()
+  end
+
+  test "span-aware definition grammar licenses a provisional cross-POS revision" do
+    for expression <- ["take a dump", "give up", "look forward to"] do
+      si = span_question(expression)
+      last = length(si.tokens) - 1
+      assert Enum.any?(si.sentence_signatures,
+        &(&1.id == :meaning_span_question and &1.roles.predicate == last))
+      assert %{status: :supported, pos: "verb"} = si.role_competition.roles[last]
+
+      out = RelationalFeedback.attach(si)
+      assert out.lifg_feedback.applied?
+      assert [%{token_index: ^last, from: "mean|proper_noun|1", to: "mean|verb|1",
+        reason: :independently_replayed_grammatical_role}] = out.lifg_feedback.applied_revisions
+      assert [%{id: "mean|verb|1", pos: "verb", score: 0.2,
+        relational_feedback_uncertain?: true,
+        structural_revision: %{exact_sense_verified?: false}}] = out.lifg_choices
+      assert out.semantic_choices == out.lifg_choices
+      assert hd(out.lifg_choices).candidate_probs == hd(si.lifg_choices).candidate_probs
+      assert out.sense_candidates == si.sense_candidates
+      assert out.active_cells == si.active_cells
+      assert Enum.any?(out.atl_slate.winners, &(&1.id == "mean|verb|1"))
+      assert :ok = SemanticInput.validate_contract(out)
+    end
+  end
+
+  test "cross-POS revision abstains on missing witnesses or missing probabilities" do
+    si = span_question("take a dump")
+    for invalid <- [
+      %{si | mwe_lexicon: []},
+      %{si | active_cells: []},
+      %{si | lifg_choices: [Map.put(hd(si.lifg_choices), :candidate_probs, nil)]}
+    ] do
+      out = RelationalFeedback.attach(invalid)
+      refute out.lifg_feedback.applied?
+      assert out.lifg_choices == invalid.lifg_choices
+      assert out.semantic_choices == invalid.semantic_choices
+    end
+
+    out = RelationalFeedback.attach(si, apply?: false)
+    assert out.lifg_feedback.structural_recommended_changes == 1
+    refute out.lifg_feedback.applied?
+    assert out.lifg_choices == si.lifg_choices
+
+    out = RelationalFeedback.attach(si, structural_pos?: false)
+    refute out.lifg_feedback.applied?
+    assert out.lifg_choices == si.lifg_choices
+  end
+
   test "refuses to change an MWE-owned canonical role" do
     si = input()
 

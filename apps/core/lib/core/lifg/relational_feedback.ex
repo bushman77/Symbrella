@@ -2,10 +2,10 @@ defmodule Core.LIFG.RelationalFeedback do
   @moduledoc """
   Wire one evidence-gated ATL -> LIFG feedback pass into Core.
 
-  Only a same-POS candidate that was present in the original Stage1 complete
-  probability distribution may replace a lexical winner. Canonical word
-  choices are updated together and ATL is rebuilt immediately. This stage
-  runs once, with no recursive reanalysis and no writes to BrainCells.
+  Same-POS relational reweighting and independently replayed, full-span
+  structural POS correction use only original scored candidates. Canonical
+  word choices are updated together and ATL is rebuilt immediately. One
+  bounded repair pass; no recursive learning or writes to BrainCells.
   """
 
   alias Brain.LIFG.RelationalFeedback, as: LIFG
@@ -18,11 +18,25 @@ defmodule Core.LIFG.RelationalFeedback do
     report = LIFG.evaluate(si, opts)
     apply? = Keyword.get(opts, :apply?, true)
 
+    structural =
+      if Keyword.get(opts, :structural_pos?, true) and structural_conflict?(si) do
+        replayed = Core.Syntax.RoleCompetition.attach(si)
+        LIFG.structural_decisions(si, Map.get(replayed, :role_competition))
+      else
+        []
+      end
+
+    report =
+      report
+      |> Map.put(:structural_decisions, structural)
+      |> Map.put(:structural_recommended_changes, Enum.count(structural, & &1.revision?))
+
     revisions =
       if apply? do
-        report.decisions
+        (structural ++ report.decisions)
         |> Enum.filter(&(&1.revision? == true))
         |> Enum.filter(&can_revise?(si, &1))
+        |> Enum.uniq_by(& &1.token_index)
         |> Enum.take(4)
       else
         []
@@ -59,7 +73,7 @@ defmodule Core.LIFG.RelationalFeedback do
         %{token_index: change.token_index,
           from: change.selected_id,
           to: change.proposed_id,
-          reason: :atl_relation_dictionary_context}
+          reason: Map.get(change, :reason, :atl_relation_dictionary_context)}
       end))
       |> Map.put(:applied?, applied != [])
       |> Map.put(:mode, if(apply?, do: :bounded_reanalysis, else: :observe_only))
@@ -106,6 +120,20 @@ defmodule Core.LIFG.RelationalFeedback do
     end)
   end
 
+  defp structural_conflict?(si) do
+    case Map.get(si, :role_competition) do
+      %{source: :core_syntax_and_attested_dictionary_pos, roles: roles} when is_map(roles) ->
+        Enum.any?(List.wrap(Map.get(si, :lifg_choices)), fn choice ->
+          case Map.get(roles, Map.get(choice, :token_index)) do
+            %{status: :supported, pos: pos} ->
+              pos_of(Map.get(choice, :id)) not in [nil, pos]
+            _ -> false
+          end
+        end)
+      _ -> false
+    end
+  end
+
   defp can_revise?(si, decision) do
     index = decision.token_index
     old = decision.selected_id
@@ -121,7 +149,9 @@ defmodule Core.LIFG.RelationalFeedback do
         Map.get(c, :token_index) == index and Map.get(c, :id) == old
       end) and
       is_map(candidate_for(si, index, new)) and
-      pos_of(old) == pos_of(new) and old != new
+      (pos_of(old) == pos_of(new) or
+        (Map.get(decision, :kind) == :structural_pos_revision and
+          pos_of(new) == decision.role_evidence.pos)) and old != new
   end
 
   defp revise_choices(choices, revisions, si) do
@@ -136,9 +166,26 @@ defmodule Core.LIFG.RelationalFeedback do
             |> Map.values()
             |> Enum.sort(:desc)
 
-          margin = max(first - second, 0.0)
+          structural? = Map.get(decision, :kind) == :structural_pos_revision
+          margin = if structural?, do: 0.0, else: max(first - second, 0.0)
 
           choice
+          |> then(fn revised ->
+            if structural? do
+              revised
+              |> Map.put(:pos, pos_of(decision.proposed_id))
+              |> Map.put(:lemma, get(candidate, :lemma) || get(candidate, :norm) ||
+                hd(String.split(decision.proposed_id, "|", parts: 2)))
+              |> Map.put(:alt_ids, Map.keys(decision.posterior) -- [decision.proposed_id])
+              |> Map.put(:structural_revision, %{from: decision.selected_id,
+                role: decision.role_evidence, probability_kind: :unchanged_lexical_prior,
+                exact_sense_verified?: false})
+              |> Map.drop([:semantic_control, :usage_register, :spatial_pp,
+                :sense_focus, :definition_context_evidence])
+            else
+              revised
+            end
+          end)
           |> Map.put(:id, decision.proposed_id)
           |> then(fn revised ->
             if Map.has_key?(revised, :chosen_id) do

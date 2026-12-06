@@ -462,6 +462,34 @@ defmodule Brain.LIFG.RoleCompetition do
           []
       end)
 
+    # Revalidate the complete surface and original MWE lexicon evidence.
+    span_questions =
+      Enum.flat_map(signatures, fn
+        %{id: :meaning_span_question, source: :core_syntax,
+          span: {0, last}, roles: roles, evidence: evidence}
+        when is_integer(last) and last in 4..7 and is_list(evidence) ->
+          phrase = Enum.map_join(2..(last - 1), " ", &Map.get(tokens, &1, ""))
+
+          if Map.get(si, :intent) in [:define, :ask, :ask_info] and
+               Enum.sort(Map.keys(tokens)) == Enum.to_list(0..last) and
+               roles == %{wh: 0, auxiliary: 1, predicate: last} and
+               Enum.all?([:complete_lexical_request, :attested_request_cues,
+                 :attested_expression_span, :original_contiguous_surface], &(&1 in evidence)) and
+               Map.get(tokens, 0) == "what" and Map.get(tokens, 1) == "does" and
+               Map.get(tokens, last) == "mean" and
+               witnessed_identity?(cells, tokens, last, "verb") and
+               attested_expression?(si, {2, last - 1}, phrase) do
+            [%{token_index: last, pos: "verb", role: :predicate,
+               frame: :meaning_span_question, span: {0, last},
+               basis: :meaning_question_predicate,
+               evidence: [:complete_lexical_request, :dictionary_pos_witness,
+                 :bounded_grammatical_role, :attested_expression_span]}]
+          else
+            []
+          end
+        _ -> []
+      end)
+
     definition_polite =
       if Enum.any?(definition_proposals, &(&1.role == :predicate)) and
            Map.get(tokens, 0) == "please" and
@@ -590,7 +618,7 @@ defmodule Brain.LIFG.RoleCompetition do
          question_proposals ++
          definition_proposals ++
          definition_polite ++
-         meaning_proposals ++
+         meaning_proposals ++ span_questions ++
          predicate_proposals ++ nominal_proposals)
       |> Enum.group_by(& &1.token_index)
       |> Enum.sort_by(&elem(&1, 0))
@@ -775,6 +803,27 @@ defmodule Brain.LIFG.RoleCompetition do
   end
 
   defp maybe_polite_proposal(_, _, _, _), do: []
+
+  @doc "Check an exact contiguous dictionary-attested expression."
+  def attested_expression?(si, {first, last} = span, phrase)
+      when is_map(si) and is_integer(first) and is_integer(last) and
+           last - first in 1..4 and is_binary(phrase) do
+    si
+    |> Map.get(:mwe_lexicon, [])
+    |> List.wrap()
+    |> Enum.any?(fn
+      %{source: :db_lexicon, span: ^span, phrase: ^phrase, size: size, senses: senses}
+      when size == last - first + 1 and is_list(senses) ->
+        Enum.any?(senses, fn
+          %{id: id, pos: pos} when is_binary(id) and is_binary(pos) ->
+            pos != "" and String.starts_with?(id, phrase <> "|" <> pos <> "|")
+          _ -> false
+        end)
+      _ -> false
+    end)
+  end
+
+  def attested_expression?(_, _, _), do: false
 
   defp any_dictionary_pos?(cells, tokens, index) do
     word = Map.get(tokens, index)

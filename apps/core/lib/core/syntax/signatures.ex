@@ -91,6 +91,7 @@ defmodule Core.Syntax.Signatures do
     existing =
       (definition_imperatives(si, nodes) ++
        definition_request_structures(si, nodes) ++
+       definition_span_questions(si, nodes) ++
        wh_aux_questions(si, nodes) ++
        wh_aux_object_questions(si, nodes) ++
        wh_modal_conditional_questions(si, nodes) ++
@@ -490,6 +491,30 @@ defmodule Core.Syntax.Signatures do
 
         true ->
           []
+      end
+    else
+      []
+    end
+  end
+
+  # A mentioned expression occupies a span, not a fabricated single token.
+  defp definition_span_questions(si, nodes) do
+    if get(si, :intent) in [:define, :ask, :ask_info] and
+         length(nodes) in 5..8 and valid_surface?(nodes) and
+         Enum.map(nodes, & &1.index) == Enum.to_list(0..(length(nodes) - 1)) do
+      last = List.last(nodes)
+      phrase = nodes |> Enum.slice(2, length(nodes) - 3) |> Enum.map_join(" ", & &1.word)
+
+      if Enum.take(Enum.map(nodes, & &1.word), 2) == ["what", "does"] and
+           last.word == "mean" and pos?(last, "verb") and
+           Brain.LIFG.RoleCompetition.attested_expression?(si, {2, last.index - 1}, phrase) do
+        [signature(:meaning_span_question, {0, last.index},
+          %{wh: 0, auxiliary: 1, predicate: last.index},
+          %{predicate: [:pos_verb]},
+          [:complete_lexical_request, :attested_request_cues,
+           :attested_expression_span, :original_contiguous_surface])]
+      else
+        []
       end
     else
       []

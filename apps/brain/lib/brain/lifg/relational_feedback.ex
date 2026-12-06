@@ -16,6 +16,7 @@ defmodule Brain.LIFG.RelationalFeedback do
   @max_edges 16
   @max_cues 2
   @max_candidates 64
+  @max_structural_candidates 256
 
   @spec evaluate(map(), keyword()) :: map()
   def evaluate(si, opts \\ [])
@@ -50,6 +51,102 @@ defmodule Brain.LIFG.RelationalFeedback do
     status: :invalid_input, edges_considered: 0, decisions: [],
     recommended_changes: 0, constraint: :no_self_sense_evidence
   }
+
+  @doc """
+  Bounded cross-POS proposal pass. Core replays grammar independently.
+  Only identical supported full-span roles can constrain an original
+  scored candidate. The original probabilities remain lexical priors;
+  the compatible winner is provisional, not a verified exact sense.
+  """
+  def structural_decisions(si, replayed) when is_map(si) and is_map(replayed) do
+    original = Map.get(si, :role_competition) || %{}
+    tokens = indexed_tokens(Map.get(si, :tokens, []))
+    indices = Map.keys(tokens) |> Enum.sort()
+
+    with %{source: :core_syntax_and_attested_dictionary_pos, roles: roles} <- original,
+         %{source: :core_syntax_and_attested_dictionary_pos, roles: fresh} <- replayed,
+         true <- is_map(roles) and is_map(fresh),
+         true <- indices != [] and length(indices) <= 64 and
+           indices == Enum.to_list(0..(length(indices) - 1)) do
+      roles
+      |> Enum.sort_by(&elem(&1, 0))
+      |> Enum.flat_map(fn {index, role} ->
+        case role do
+          %{status: :supported, pos: pos, role: kind, span: {0, last}, evidence: evidence}
+          when kind in [:predicate, :subject_head, :nominal_head] and
+               is_binary(pos) and is_list(evidence) ->
+            choice = Enum.find(List.wrap(Map.get(si, :lifg_choices)),
+              &(Map.get(&1, :token_index) == index))
+            chosen = if is_map(choice), do: Map.get(choice, :id), else: nil
+
+            if last == List.last(indices) and role == Map.get(fresh, index) and
+                 :dictionary_pos_witness in evidence and is_binary(chosen) and
+                 sense_pos(chosen) != pos do
+              [structural_target(si, tokens, index, role, choice)]
+            else
+              []
+            end
+          _ -> []
+        end
+      end)
+      |> Enum.take(4)
+    else
+      _ -> []
+    end
+  end
+
+  def structural_decisions(_, _), do: []
+
+  defp structural_target(si, tokens, index, role, choice) do
+    old = Map.get(choice, :id)
+    probs = Map.get(choice, :candidate_probs)
+    buckets = Map.get(si, :sense_candidates) || %{}
+    bucket = Map.get(buckets, index) || Map.get(buckets, Integer.to_string(index)) || []
+    word = Map.get(tokens, index)
+
+    base = %{kind: :structural_pos_revision, token_index: index, selected_id: old,
+      proposed_id: old, revision?: false, role_evidence: role,
+      adjustments: [], exact_sense_verified?: false}
+
+    if is_map(probs) and map_size(probs) in 2..@max_structural_candidates and
+         complete_distribution?(probs) and Map.has_key?(probs, old) and
+         is_list(bucket) and length(bucket) <= @max_structural_candidates and
+         is_binary(word) do
+      candidates = Map.new(Enum.filter(bucket, &is_map/1), &{get(&1, :id), &1})
+
+      if Enum.all?(Map.keys(probs), &Map.has_key?(candidates, &1)) do
+        ranked =
+          probs
+          |> Enum.filter(fn {id, _} ->
+            sense_pos(id) == role.pos and sense_lemma(id) == word and
+              lexical_evidence?(Map.get(candidates, id))
+          end)
+          |> Enum.sort_by(fn {id, p} -> {-p, id} end)
+
+        case ranked do
+          [{id, p} | rest] ->
+            second = case rest do
+              [{_, next} | _] -> next
+              [] -> 0.0
+            end
+
+            if p - second > 1.0e-6 do
+              Map.merge(base, %{status: :revision_proposed, revision?: true,
+                proposed_id: id, posterior: probs, original_prob: Map.get(probs, old),
+                proposed_prob: p, probability_kind: :unchanged_lexical_prior,
+                reason: :independently_replayed_grammatical_role})
+            else
+              Map.put(base, :status, :compatible_sense_tie)
+            end
+          [] -> Map.put(base, :status, :no_scored_compatible_candidate)
+        end
+      else
+        Map.put(base, :status, :incomplete_candidate_records)
+      end
+    else
+      Map.put(base, :status, :missing_complete_probabilities)
+    end
+  end
 
   @doc "Extract only relationships whose indices match both Syntax and ATL."
   @spec structural_edges(map()) :: [map()]

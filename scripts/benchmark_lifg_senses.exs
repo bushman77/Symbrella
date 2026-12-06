@@ -53,11 +53,29 @@ defmodule Symbrella.BenchmarkLIFGSenses do
     }
   ]
 
+  # Public diagnostic contrasts, not held-out or reviewed exact-sense gold.
+  @p054_cases [
+    %{sentence: "What does take a dump mean?", word: "mean",
+      expected_pos: "verb", meaning: "signify or denote"},
+    %{sentence: "Do you know what take a dump means?", word: "means",
+      expected_pos: "verb", meaning: "signifies"},
+    %{sentence: "What is the mean of 2 and 4?", word: "mean",
+      expected_pos: "noun", meaning: "arithmetic average"},
+    %{sentence: "What is the mean of 2 and 4?", word: "2",
+      expected_pos: "numeral", meaning: "integer 2 (grounding not yet implemented)"},
+    %{sentence: "What is the mean of 2 and 4?", word: "4",
+      expected_pos: "numeral", meaning: "integer 4 (grounding not yet implemented)"},
+    %{sentence: "What is the MEAN stack?", word: "mean",
+      expected_pos: "proper_noun", meaning: "software stack"},
+    %{sentence: "What does give up mean?", word: "mean",
+      expected_pos: "verb", meaning: "signify or denote"}
+  ]
+
   def run(argv) do
     {opts, rest, errors} =
       OptionParser.parse(argv,
         strict: [sentence: :string, word: :string, gold: :string, help: :boolean,
-                 grammar_weight: :float, sense_focus: :boolean]
+                 grammar_weight: :float, sense_focus: :boolean, p054: :boolean, structural_pos: :boolean]
       )
 
     if errors != [] or rest != [] do
@@ -66,7 +84,7 @@ defmodule Symbrella.BenchmarkLIFGSenses do
     end
 
     if opts[:help] do
-      IO.puts("Usage: mix run scripts/benchmark_lifg_senses.exs [--sentence TEXT --word WORD | --gold FILE] [--grammar-weight FLOAT] [--no-sense-focus]")
+      IO.puts("Usage: mix run scripts/benchmark_lifg_senses.exs [--sentence TEXT --word WORD | --gold FILE] [--grammar-weight FLOAT] [--no-sense-focus] [--p054] [--no-structural-pos]")
     else
       cases = cases(opts)
       IO.puts("\n=== Current production LIFG word-sense evaluation ===")
@@ -122,6 +140,9 @@ defmodule Symbrella.BenchmarkLIFGSenses do
       opts[:sentence] || opts[:word] ->
         raise ArgumentError, "Supply both --sentence and --word"
 
+      opts[:p054] ->
+        @cases ++ @p054_cases
+
       true ->
         @cases
     end
@@ -161,7 +182,8 @@ defmodule Symbrella.BenchmarkLIFGSenses do
         comprehension_wm?: false,
         # Isolate lexical comparisons from transient carryover between cases.
         neuron_activation?: false,
-        lifg_opts: lifg_opts
+        lifg_opts: lifg_opts,
+        lifg_relational_feedback_opts: [structural_pos?: Keyword.get(opts, :structural_pos, true)]
       )
 
     target_indices =
@@ -190,6 +212,9 @@ defmodule Symbrella.BenchmarkLIFGSenses do
           %{entries: entries} -> Enum.find(entries, &(Map.get(&1, :token_index) == index))
           _ -> nil
         end
+
+      structural = Map.get(si.lifg_feedback || %{}, :structural_decisions, [])
+      if structural != [], do: IO.inspect(structural, label: "P-054 structural reanalysis")
 
       final_id = if is_map(final), do: Map.get(final, :id), else: nil
       raw_id = if is_map(report), do: Map.get(report, :raw_winner), else: nil

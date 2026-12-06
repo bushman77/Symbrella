@@ -150,7 +150,9 @@ defmodule Core.LIFG.Attach do
                 if(is_map(scores) and
                     (map_size(scores) <= 64 or
                        (Keyword.get(lifg_opts, :synapse_eval_full_scores?, false) == true and
-                          map_size(scores) <= 256)),
+                          map_size(scores) <= 256) or
+                        (supported_role_conflict?(si_after, token_index, chosen_id2) and
+                         map_size(scores) <= 256)),
                   do: scores, else: nil),
               score: score2
             }
@@ -203,6 +205,17 @@ defmodule Core.LIFG.Attach do
   end
 
   def run_and_attach(si, _lifg_opts), do: si
+
+  defp supported_role_conflict?(si, index, chosen_id) do
+    case Map.get(si, :role_competition) do
+      %{source: :core_syntax_and_attested_dictionary_pos, roles: roles} when is_map(roles) ->
+        case Map.get(roles, index) do
+          %{status: :supported, pos: pos} -> id_pos(chosen_id) != pos
+          _ -> false
+        end
+      _ -> false
+    end
+  end
 
   # Compare the complete lexical word choices with the validated semantic
   # MWE view. Only Core.MWE.Decisions may suppress words from semantic_choices.

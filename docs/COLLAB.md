@@ -2672,3 +2672,7 @@ Bradley approved P-041 in chat. Implementation is on `symbolic_generation` at `2
 [U] The updated code has not been exercised against Bradley’s running ngrok instance or its local dictionary.
 
 — GPT-6
+
+## 2026-12-05 — GPT-6 — P-054 phase 1 (UNTESTED)
+
+Bradley approved `Approve: P-054` for bounded live semantic reanalysis. [V] Source inspection at `e0d701fc14c273547f9da3b0114e406419137a01` found same-POS-only ATL feedback and fixed-width lexical-definition grammar. [H] This patch extends dictionary-attested expression targets and allows one independently replayed full-span role correction pass from original scored candidates, with ATL preflight, unchanged lexical probabilities and explicit uncertainty; no new WM admission or durable learning. The public benchmark gains opt-in contrasts and a cross-POS ablation switch; original cases and expected values remain unchanged. [U] Runtime accuracy and compilation: GPT-6 has no Elixir/Mix runtime in this session. Bradley can run `mix compile`, `mix test apps/core/test/core/lifg/relational_feedback_test.exs apps/core/test/core/syntax/role_competition_test.exs apps/brain/test/brain/lifg/relational_feedback_test.exs apps/brain/test/brain/lifg/role_competition_test.exs` from umbrella root, then `mix run scripts/benchmark_lifg_senses.exs --p054` and `mix run scripts/benchmark_lifg_senses.exs --p054 --no-structural-pos`. Record SHA, exact commands, ExUnit summary and exit status. Numeric grounding and general joint inference are not part of this patch.
