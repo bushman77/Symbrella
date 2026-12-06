@@ -68,6 +68,60 @@ Hooks.CameraPreview = {
   }
 }
 
+// The server owns the phase clock. Browser audio and rendering are best effort.
+Hooks.SensoryExperiment = {
+  mounted() {
+    this.lastCue = this.el.dataset.cue
+    this.onClick = (event) => {
+      if (event.target.closest("#experiment-start, #experiment-resume")) {
+        const Audio = window.AudioContext || window.webkitAudioContext
+        if (Audio) {
+          try {
+            this.audio ||= new Audio()
+            this.audio.resume().catch(() => {})
+          } catch (_) {}
+        }
+      }
+      if (event.target.closest("[data-experiment-download]")) {
+        const data = this.el.querySelector("#experiment-export-data")
+        if (!data) return
+        const url = URL.createObjectURL(new Blob([data.textContent], {type: "application/json"}))
+        const link = document.createElement("a")
+        link.href = url
+        link.download = "symbrella-experiment.json"
+        link.click()
+        setTimeout(() => URL.revokeObjectURL(url), 1000)
+      }
+    }
+    this.onVisibility = () => {
+      if (!document.hidden) this.pushEvent("experiment-sync", {})
+    }
+    this.el.addEventListener("click", this.onClick)
+    document.addEventListener("visibilitychange", this.onVisibility)
+  },
+  updated() {
+    const cue = this.el.dataset.cue
+    if (cue === this.lastCue) return
+    this.lastCue = cue
+    if (document.hidden || this.audio?.state !== "running") return
+    if (!/:(preparing|measuring|completed|aborted)$/.test(cue)) return
+    const oscillator = this.audio.createOscillator()
+    const gain = this.audio.createGain()
+    oscillator.frequency.value = cue.endsWith(":measuring") ? 880 : 440
+    gain.gain.value = 0.08
+    oscillator.connect(gain).connect(this.audio.destination)
+    oscillator.start()
+    oscillator.stop(this.audio.currentTime + 0.22)
+    oscillator.onended = () => { oscillator.disconnect(); gain.disconnect() }
+  },
+  reconnected() { this.pushEvent("experiment-sync", {}) },
+  destroyed() {
+    this.el.removeEventListener("click", this.onClick)
+    document.removeEventListener("visibilitychange", this.onVisibility)
+    this.audio?.close().catch(() => {})
+  }
+}
+
 const setTheme = (theme) => {
   if (theme === "system") {
     localStorage.removeItem("phx:theme")

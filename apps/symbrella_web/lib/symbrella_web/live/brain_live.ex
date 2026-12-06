@@ -75,6 +75,7 @@ defmodule SymbrellaWeb.BrainLive do
       |> assign_new(:wm, fn -> %{} end)
       |> assign_new(:activation_samples, fn -> [] end)
       |> assign_new(:social_activity, fn -> SocialBrainActivity.latest() end)
+      |> assign_new(:experiment_error, fn -> nil end)
       |> MoodHud.seed()
       |> maybe_seed_intent_from_brain()
       |> refresh_selected()
@@ -113,6 +114,7 @@ defmodule SymbrellaWeb.BrainLive do
     ~H"""
     <Layouts.app flash={@flash} current_scope={assigns[:current_scope]}>
       <div id="brain-report-root">
+        <SymbrellaWeb.Components.Brain.ExperimentPanel.panel run={@experiment_run} error={@experiment_error} />
         {BrainHTML.brain(assigns)}
 
         <section id="brain-visual-telemetry"
@@ -301,6 +303,20 @@ defmodule SymbrellaWeb.BrainLive do
     send(self(), :refresh_selected)
     {:noreply, assign(socket, :selected, sel)}
   end
+
+  @impl true
+  def handle_event("experiment-start", %{"experiment" => %{"protocol" => id}}, socket) do
+    experiment_reply(socket, Brain.Experiment.Runner.start(id))
+  end
+
+  def handle_event("experiment-pause", _, socket),
+    do: experiment_reply(socket, Brain.Experiment.Runner.pause())
+  def handle_event("experiment-resume", _, socket),
+    do: experiment_reply(socket, Brain.Experiment.Runner.resume())
+  def handle_event("experiment-abort", _, socket),
+    do: experiment_reply(socket, Brain.Experiment.Runner.abort())
+  def handle_event("experiment-sync", _, socket),
+    do: {:noreply, assign(socket, :experiment_run, experiment_status())}
 
   # Graph is the primary atlas view; list remains keyboard/touch friendly.
   @impl true
@@ -589,6 +605,19 @@ defmodule SymbrellaWeb.BrainLive do
   defp status_val(m, k) when is_map(m), do: Map.get(m, k) || Map.get(m, to_string(k))
   defp status_val(_, _), do: nil
 
+  defp experiment_status do
+    case Brain.Experiment.Runner.status() do
+      %{} = run -> run
+      _ -> %{stage: :unavailable}
+    end
+  end
+
+  defp experiment_reply(socket, result) do
+    {:noreply, socket
+      |> assign(:experiment_error, if(result == :ok, do: nil, else: result))
+      |> assign(:experiment_run, experiment_status())}
+  end
+
   defp refresh_selected(socket) do
     selected = socket.assigns[:selected] || default_selected()
     {snapshot, status} = fetch_snapshot_and_status(selected)
@@ -606,6 +635,7 @@ defmodule SymbrellaWeb.BrainLive do
     socket
     |> assign(:snapshot, snapshot)
     |> assign(:visual_telemetry, visual)
+    |> assign(:experiment_run, experiment_status())
     |> assign(:clock, BrainRuntime.cycle_snapshot())
     |> assign(:region_status, status)
     |> assign(:self_portrait, self_portrait)
