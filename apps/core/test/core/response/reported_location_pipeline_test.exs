@@ -159,6 +159,15 @@ defmodule Core.Response.ReportedLocationPipelineTest do
     assert comparison.previous_distinct_report.container == "the blue box"
     assert comparison.prior_requested_report == nil
     assert comparison.factual_authority? == false
+    assert %{operation: :compare_location, status: :eligible} =
+      plan = SemanticStrategy.select(result)
+    assert {:ok, reply, :symbolic_generation, reflection} =
+      SemanticStrategy.realize(plan, result.sentence, %{risk_bucket: :low}, %{action: :answer}, result)
+    assert reply =~ "the blue box"
+    assert reply =~ "the red drawer"
+    assert reply =~ "no matching earlier report for the blue drawer"
+    assert reflection.factual_claims? == false
+    assert result.response_text =~ "the red drawer"
 
     current = turn("Is the coin in the red drawer?", sid)
     assert current.wm_context.location_comparison.status == :matches_latest_report

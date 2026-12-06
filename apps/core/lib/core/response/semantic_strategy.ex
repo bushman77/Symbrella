@@ -73,8 +73,15 @@ defmodule Core.Response.SemanticStrategy do
                   "According to your latest report, #{latest}."
 
                 {:different_from_latest_report, :continuation, %{container: container}} ->
+                  clarification =
+                    if is_nil(comparison.prior_requested_report) do
+                      " I found no matching earlier report for #{comparison.requested_container} in the retrieved history."
+                    else
+                      ""
+                    end
+
                   "You previously said #{current.subject_surface} was in #{container}. " <>
-                    "Your latest report says #{latest}."
+                    "Your latest report says #{latest}." <> clarification
 
                 _ ->
                   "Your latest report says #{latest}, not #{comparison.requested_container}."
