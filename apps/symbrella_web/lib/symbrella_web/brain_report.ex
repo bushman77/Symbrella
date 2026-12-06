@@ -73,6 +73,12 @@ defmodule SymbrellaWeb.BrainReport do
   end
   # The comparison is captured during attachment, not recalculated at export.
   # Only the selected hippocampal snapshot is inspected; no extra runtime read.
+  defp relevance_shadow(:hippocampus, %{status: %{state: state}}),
+    do: relevance_shadow(:hippocampus, state)
+
+  defp relevance_shadow(:hippocampus, %{state: state}),
+    do: relevance_shadow(:hippocampus, state)
+
   defp relevance_shadow(:hippocampus, %{last_relevance_shadow: %{} = receipt}), do: receipt
   defp relevance_shadow(:hippocampus, _), do: %{status: :not_observed}
   defp relevance_shadow(_, _), do: %{status: :select_hippocampus}
