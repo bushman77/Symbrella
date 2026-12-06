@@ -31,11 +31,21 @@ defmodule Core.LIFG.RelationalFeedback do
         Keyword.get(opts, :conceptual?, true),
       do: Core.Syntax.Signatures.detect(si), else: []
     conceptual = LIFG.conceptual(si, replayed, opts)
+    # Replay role support only where the new finite-clause pass can operate.
+    predicate_roles =
+      if Keyword.get(opts, :predicate_competition?, true) and
+           Enum.any?(replayed, &match?(%{id: :finite_pp_clause}, &1)) do
+        si |> Map.put(:sentence_signatures, replayed)
+        |> Core.Syntax.RoleCompetition.attach() |> Map.get(:role_competition)
+      end
+    predicate = LIFG.predicate_conceptual(si, replayed, predicate_roles, opts)
 
     report =
       report
       |> Map.put(:conceptual_competition, conceptual)
+      |> Map.put(:predicate_competition, predicate)
       |> Map.put(:predicate_morphology, Brain.LIFG.ContextFit.predicate_morphology(si))
+      |> Map.put(:predicate_morphology_audit, Brain.LIFG.ContextFit.predicate_morphology_audit(si))
       |> Map.put(:structural_decisions, structural)
       |> Map.put(:structural_recommended_changes, Enum.count(structural, & &1.revision?))
 
@@ -45,10 +55,13 @@ defmodule Core.LIFG.RelationalFeedback do
           |> Enum.filter(&can_revise?(si, &1)) |> Enum.uniq_by(& &1.token_index) |> Enum.take(4)
         reserved = MapSet.new(Enum.map(priority, & &1.token_index))
         {joint, protected} =
-          conceptual.edges
+          (conceptual.edges ++ predicate.edges)
           |> Enum.reduce({[], reserved}, fn edge, {accepted, protected} ->
             proposals = edge.decisions
-            indices = MapSet.new([edge.modifier, edge.head])
+            indices = case edge do
+              %{modifier: modifier, head: head} -> MapSet.new([modifier, head])
+              %{subject: subject, predicate: predicate_index} -> MapSet.new([subject, predicate_index])
+            end
             cond do
               proposals != [] and MapSet.disjoint?(indices, protected) and
                   length(priority) + length(accepted) + length(proposals) <= 4 and
@@ -110,7 +123,10 @@ defmodule Core.LIFG.RelationalFeedback do
       %{pairs: Map.get(conceptual, :pairs_evaluated, 0), revisions: length(applied)},
       %{status: conceptual.status, factual_authority?: false,
         morphology: Map.get(result, :predicate_morphology),
-        morphology_audit: Brain.LIFG.ContextFit.predicate_morphology_audit(si),
+        morphology_audit: Map.get(result, :predicate_morphology_audit),
+        predicate_competition: %{status: predicate.status, pairs: predicate.pairs_evaluated,
+          edges: Enum.map(predicate.edges, &Map.take(&1, [:subject, :predicate, :span, :status,
+            :uncertainty, :pair_count, :joint_gap, :positive_pairs, :preferred_pair]))},
         signature_hypotheses: length(get_in(conceptual, [:signature_filter, :hypotheses]) || []),
         edges: Enum.map(conceptual.edges, fn edge ->
           compact = Map.take(edge, [:modifier, :head, :span, :status, :pair_count, :joint_gap])
@@ -155,9 +171,12 @@ defmodule Core.LIFG.RelationalFeedback do
         _ -> []
       end
 
-    Enum.all?(revisions, fn %{token_index: index, proposed_id: id} ->
-      Enum.any?(winners, fn winner ->
-        Map.get(winner, :token_index) == index and Map.get(winner, :id) == id
+    Enum.all?(revisions, fn %{token_index: index, proposed_id: id} = change ->
+      required = Map.put(Map.get(change, :pair_witness_ids, %{}), index, id)
+      Enum.all?(required, fn {slot, expected} ->
+        Enum.any?(winners, fn winner ->
+          Map.get(winner, :token_index) == slot and Map.get(winner, :id) == expected
+        end)
       end)
     end)
   end

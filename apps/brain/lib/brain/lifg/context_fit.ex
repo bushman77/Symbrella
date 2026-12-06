@@ -230,9 +230,6 @@ defmodule Brain.LIFG.ContextFit do
       _ -> %{}
     end
 
-    tokens = Map.get(si, :tokens, []) |> List.wrap()
-    cells = Map.get(si, :active_cells, []) |> List.wrap()
-
     Enum.reduce(roles, %{}, fn
       {subject, %{status: :supported, role: :subject_head, pos: "noun",
         basis: :complete_finite_pp_clause, span: span}}, acc ->
@@ -240,15 +237,7 @@ defmodule Brain.LIFG.ContextFit do
           %{status: :supported, pos: "verb", role: :predicate, span: predicate_span} ->
             # Compatible finite-predicate proposals can have different bases.
             if compatible_predicate_span?(span, predicate_span, subject + 1) do
-            surface = Enum.find_value(tokens, fn token ->
-              if Map.get(token, :index) == subject + 1 and Map.get(token, :n, 1) == 1,
-                do: Map.get(token, :phrase)
-            end)
-            word = if is_binary(surface), do: String.downcase(String.trim(surface)), else: nil
-            buckets = Map.get(si, :sense_candidates) || %{}
-            candidates = Map.get(buckets, subject + 1) ||
-              Map.get(buckets, Integer.to_string(subject + 1)) || []
-            witnesses = (cells ++ List.wrap(candidates)) |> Enum.flat_map(&finite_root(&1, word))
+            witnesses = predicate_root_witnesses(si, subject + 1)
             case witnesses |> Enum.map(& &1.root) |> Enum.uniq() do
               [root] ->
                 Map.put(acc, subject, %{source: :dictionary_finite_form_of,
@@ -267,6 +256,63 @@ defmodule Brain.LIFG.ContextFit do
 
   def predicate_morphology(_), do: %{}
 
+  @doc """
+  Preserve all independently attested finite root alternatives. A nonunique
+  root must not become a scalar context cue. P-060 can instead compare the
+  original subject and predicate candidates jointly.
+  """
+  def predicate_root_witnesses(si, index) when is_map(si) and is_integer(index) do
+    {word, cells} = predicate_records(si, index)
+    cells |> Enum.flat_map(&finite_form_roots(&1, word)) |> Enum.uniq()
+    |> Enum.sort_by(&{&1.root, &1.id})
+  end
+  def predicate_root_witnesses(_, _), do: []
+
+  defp predicate_records(si, index) do
+    token = Enum.find(List.wrap(Map.get(si, :tokens)), fn t ->
+      Map.get(t, :index) == index and Map.get(t, :n, 1) == 1
+    end)
+    surface = if is_map(token), do: Map.get(token, :phrase)
+    word = if is_binary(surface), do: surface |> String.downcase() |> String.trim()
+      |> String.replace(~r/^\p{P}+|\p{P}+$/u, "")
+    buckets = Map.get(si, :sense_candidates) || %{}
+    cells = List.wrap(Map.get(si, :active_cells)) ++
+      List.wrap(Map.get(buckets, index) || Map.get(buckets, Integer.to_string(index)))
+    if is_binary(word) and word != "" and length(cells) <= 4096 do
+      records = Enum.filter(cells, fn cell ->
+        id = Safe.get(cell, :id)
+        is_binary(id) and String.starts_with?(id, word <> "|verb|")
+      end)
+      {word, records}
+    else
+      {word, []}
+    end
+  end
+
+  defp predicate_record_audit(si, index) do
+    {word, records} = predicate_records(si, index)
+    records
+    |> Enum.map(fn cell ->
+      gloss = Safe.get(cell, :definition)
+      %{id: Safe.get(cell, :id),
+        definition_excerpt: if(is_binary(gloss), do: String.slice(gloss, 0, 240)),
+        tags: Safe.get(cell, :semantic_atoms, []) |> List.wrap()
+          |> Enum.filter(&(is_binary(&1) and String.starts_with?(&1, "tag:"))) |> Enum.take(16),
+        extracted_roots: finite_form_roots(cell, word)}
+    end)
+    |> Enum.uniq()
+    |> Enum.sort_by(&{&1.id, &1.definition_excerpt})
+    |> Enum.take(16)
+  end
+
+  @doc "Extract finite form-of roots from one exact dictionary record."
+  def finite_form_roots(cell, surface) when is_binary(surface) do
+    word = surface |> String.downcase() |> String.trim()
+      |> String.replace(~r/^\p{P}+|\p{P}+$/u, "")
+    finite_root(cell, word)
+  end
+  def finite_form_roots(_, _), do: []
+
   @doc "Diagnostic only: show dictionary root witnesses and actual delivery status."
   def predicate_morphology_audit(si) when is_map(si) do
     roles = case Map.get(si, :role_competition) do
@@ -279,19 +325,19 @@ defmodule Brain.LIFG.ContextFit do
       roles: %{subject_head: _, predicate: _}}, &1))
     |> Enum.take(4)
     |> Enum.map(fn %{span: span, roles: %{subject_head: subject, predicate: predicate}} ->
-      token = Enum.find(List.wrap(Map.get(si, :tokens)), fn t ->
-        Map.get(t, :index) == predicate and Map.get(t, :n, 1) == 1
-      end)
-      surface = if is_map(token), do: Map.get(token, :phrase)
-      word = if is_binary(surface), do: String.downcase(String.trim(surface))
-      buckets = Map.get(si, :sense_candidates) || %{}
-      cells = List.wrap(Map.get(si, :active_cells)) ++
-        List.wrap(Map.get(buckets, predicate) || Map.get(buckets, Integer.to_string(predicate)))
-      witnesses = cells |> Enum.flat_map(&finite_root(&1, word)) |> Enum.uniq() |> Enum.take(16)
+      witnesses = predicate_root_witnesses(si, predicate)
+      alternatives = witnesses |> Enum.map(& &1.root) |> Enum.uniq()
+      status = cond do
+        Map.has_key?(roots, subject) -> :delivered
+        witnesses == [] -> :no_attested_finite_root
+        length(alternatives) > 1 -> :ambiguous_root_alternatives
+        true -> :role_or_span_gate_not_satisfied
+      end
       %{span: span, subject_index: subject, predicate_index: predicate,
         subject_role: Map.get(roles, subject), predicate_role: Map.get(roles, predicate),
-        root_witnesses: witnesses, delivered: Map.get(roots, subject),
-        status: if(Map.has_key?(roots, subject), do: :delivered, else: :not_delivered)}
+        root_witnesses: Enum.take(witnesses, 16), root_count: length(alternatives),
+        witness_count: length(witnesses), predicate_records: predicate_record_audit(si, predicate),
+        delivered: Map.get(roots, subject), status: status}
     end)
   end
   def predicate_morphology_audit(_), do: []
@@ -309,9 +355,16 @@ defmodule Brain.LIFG.ContextFit do
     tags = Safe.get(cell, :semantic_atoms, []) |> List.wrap()
     gloss = Safe.get(cell, :definition) || ""
     if is_binary(id) and String.starts_with?(id, word <> "|verb|") and
-         is_binary(gloss) and
-         ("tag:form-of" in tags or Regex.match?(~r/\A\(form-of(?:,|\))/i, gloss)) do
-      case Regex.run(~r/\b(?:simple past(?: and past participle)?|third-person singular simple present indicative) of (\p{L}+)\s*[.]?\s*$/iu, gloss) do
+         not String.ends_with?(id, "|fallback") and is_binary(gloss) do
+      label = case Regex.run(~r/\A\s*(?:\([^)]{1,160}\)\s*)+/u, gloss) do
+        [prefix] -> prefix
+        _ -> ""
+      end
+      text = String.replace(gloss, ~r/\A\s*(?:\([^)]{1,160}\)\s*)+/u, "") |> String.trim()
+      attested? = "tag:form-of" in tags or Regex.match?(~r/\bform-of\b/i, label)
+      parsed = if attested?, do: Regex.run(
+        ~r/\A(?:simple past(?: tense)?(?: and past participle)?|third-person singular simple present indicative) of (\p{L}+)\s*[.]?\s*$/iu, text)
+      case parsed do
         [_, root] -> [%{root: String.downcase(root), id: id}]
         _ -> []
       end

@@ -227,13 +227,16 @@ defmodule Core.LIFG.Attach do
 
   def run_and_attach(si, _lifg_opts), do: si
 
-  # Preserve complete priors for bounded adjective–noun signature slots.
+  # Preserve complete priors for bounded conceptual modifier and predicate slots.
   defp conceptual_slot?(si, index) do
     Enum.any?(List.wrap(Map.get(si, :sentence_signatures)), fn
       %{id: :noun_phrase, source: :core_syntax,
         roles: %{determiner: _, modifier: modifier, head: head},
         required_features: %{modifier: [:pos_adjective], head: [:pos_noun]}} ->
         index in [modifier, head]
+      %{id: :finite_pp_clause, source: :core_syntax,
+        roles: %{subject_head: subject, predicate: predicate}} ->
+        index in [subject, predicate]
       _ -> false
     end)
   end

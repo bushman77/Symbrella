@@ -177,6 +177,11 @@ defmodule Brain.LIFG.RelationalFeedback do
     |> Map.put(:signature_filter, Brain.LIFG.SignatureFilter.views(si, replayed_signatures))
   end
 
+  @doc "P-060: bounded uncertainty-directed finite subject/predicate competition."
+  def predicate_conceptual(si, replayed_signatures, replayed_roles, opts) do
+    Brain.LIFG.PredicateCompetition.evaluate(si, replayed_signatures, replayed_roles, opts)
+  end
+
   @doc "Extract only relationships whose indices match both Syntax and ATL."
   @spec structural_edges(map()) :: [map()]
   def structural_edges(%{} = si) do
