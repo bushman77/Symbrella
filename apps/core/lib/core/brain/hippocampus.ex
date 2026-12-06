@@ -80,6 +80,10 @@ defmodule Core.Brain.Hippocampus do
 
   @spec persist(map(), keyword()) :: map()
   def persist(%{} = si, opts) when is_list(opts) do
+    # Only fresh user reports are persisted here. Recalled questions never
+    # become new assertions, and diagnostic persistence opt-outs are honored.
+    _ = Core.Semantic.ContextualLocation.remember(si, opts)
+
     _ =
       Runtime.apply_if_exported(
         Brain.Hippocampus.Writer,

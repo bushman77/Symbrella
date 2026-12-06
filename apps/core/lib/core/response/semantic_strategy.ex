@@ -62,10 +62,23 @@ defmodule Core.Response.SemanticStrategy do
         case realizer do
           :reported_location ->
             report = plan.report
-            reply = "You said #{report.subject_surface} is in #{report.container}."
-            {:ok, reply, %{status: :symbolic_realized, provenance: :speaker_report,
+            remembered? = Map.get(report, :memory_source) == :owner_scoped_hippocampal_report
+            prefix = if remembered?, do: "You previously said", else: "You said"
+            reply = "#{prefix} #{report.subject_surface} is in #{report.container}."
+
+            reflection = %{status: :symbolic_realized, provenance: :speaker_report,
               source_turn_sha256: report.source_turn_sha256, semantic_verified?: false,
-              factual_claims?: false, llm_called?: false}}
+              factual_claims?: false, llm_called?: false}
+
+            reflection =
+              if remembered? do
+                Map.merge(reflection, Map.take(report,
+                  [:memory_source, :source_episode_id, :recollection_scope]))
+              else
+                reflection
+              end
+
+            {:ok, reply, reflection}
 
           :symbolic_generation ->
             SymbolicGeneration.generate(text, features, decision, si)
@@ -103,7 +116,9 @@ defmodule Core.Response.SemanticStrategy do
          ^context <- Core.Brain.WM.Comprehension.admitted_context(session),
          {:ok, %{operation: op, target: %{lemma: ^noun}} = frame}
            when op in [:report_location, :locate_entity] <- ProvisionalInterpretation.verified(si),
-         true <- op == :locate_entity or Map.get(frame, :reported_location) == report do
+         true <- op == :locate_entity or Map.get(frame, :reported_location) == report,
+         true <- Map.get(report, :memory_source) != :owner_scoped_hippocampal_report or
+           (op == :locate_entity and Core.Semantic.ContextualLocation.recall(si) == report) do
       operation = if op == :report_location, do: :acknowledge_location, else: :answer_location
       plan(operation, :direct_relation, :eligible, :reported_location, :speaker_report,
         %{report: report, factual_authority?: false})

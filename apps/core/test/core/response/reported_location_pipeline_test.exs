@@ -5,6 +5,7 @@ defmodule Core.Response.ReportedLocationPipelineTest do
   alias Core.Response.SemanticStrategy
   alias Core.Semantic.ProvisionalInterpretation
   alias Db.BrainCell
+  import Ecto.Query
 
   setup do
     old = Application.fetch_env(:core, :llm_inference_enabled?)
@@ -17,8 +18,20 @@ defmodule Core.Response.ReportedLocationPipelineTest do
     end)
 
     session = "location-#{System.unique_integer([:positive])}"
-    on_exit(fn -> Brain.defocus(Comprehension.frame_id(session)) end)
-    {:ok, session: session}
+    owner = session <> "-owner"
+    old_owner = Application.fetch_env(:symbrella, :memory_owner_id)
+    Application.put_env(:symbrella, :memory_owner_id, owner)
+
+    on_exit(fn ->
+      Brain.defocus(Comprehension.frame_id(session))
+      case old_owner do
+        {:ok, value} -> Application.put_env(:symbrella, :memory_owner_id, value)
+        :error -> Application.delete_env(:symbrella, :memory_owner_id)
+      end
+      Db.delete_all(from(e in Db.Episode, where: fragment("? ->> 'owner' = ?", e.meta, ^owner)))
+    end)
+
+    {:ok, session: session, owner: owner}
   end
 
   defp seed(word, pos) do
@@ -31,9 +44,9 @@ defmodule Core.Response.ReportedLocationPipelineTest do
     on_exit(fn -> Db.delete!(cell) end)
   end
 
-  defp turn(text, session) do
+  defp turn(text, session, persist \\ false) do
     Core.resolve_input(text, mode: :prod, session_id: session, experience_origin: :user_turn,
-      comprehension_wm?: true, response: :auto, persist_episodes: false,
+      comprehension_wm?: true, response: :auto, persist_episodes: persist,
       execute_agency_commands?: false)
   end
 
@@ -74,6 +87,52 @@ defmodule Core.Response.ReportedLocationPipelineTest do
     unrelated = turn("Where is the pencil?", sid)
     refute unrelated.wm_context.reported_location
     refute unrelated.response_text =~ "in a jar"
+  end
+
+  test "durable exact-relation recollection supplies live comprehension in a fresh session",
+      %{session: sid, owner: owner} do
+    seed("coin", "noun")
+    seed("box", "noun")
+    seed("blue", "adjective")
+
+    statement = "The coin is in the blue box."
+    first = turn(statement, sid, true)
+    digest = first.wm_context.reported_location.source_turn_sha256
+    assert %{report_schema: :bounded_containment_v1, source_turn_sha256: ^digest,
+             episode_id: episode_id, location: "the blue box"} =
+      Brain.Hippocampus.user_observation(owner, "coin")
+
+    # Remove the original admitted frame. An exact previous question is not
+    # an assertion and cannot supersede the location-bearing report.
+    Brain.defocus(Comprehension.frame_id(sid))
+    other = sid <> "-fresh"
+    foreign = sid <> "-foreign"
+    on_exit(fn ->
+      Brain.defocus(Comprehension.frame_id(other))
+      Brain.defocus(Comprehension.frame_id(foreign))
+    end)
+
+    result = turn("Where is the coin?", other)
+    assert %{memory_source: :owner_scoped_hippocampal_report,
+             source_episode_id: ^episode_id, recollection_scope: :cross_session,
+             source_turn_sha256: ^digest, factual_authority?: false} =
+      result.wm_context.reported_location
+    assert result.wm_context.provisional_interpretation.referent_status == :candidate_owner_recollection
+    refute :location in result.wm_context.provisional_interpretation.missing
+    assert result.response_text == "You previously said the coin is in the blue box."
+    assert %{strategy_operation: :answer_location, source_episode_id: ^episode_id,
+             factual_claims?: false, llm_called?: false} = result.response_meta.response_reflection
+
+    repeat = turn("Where is the coin?", other)
+    assert repeat.response_text == result.response_text
+    assert %{episode_id: ^episode_id} = Brain.Hippocampus.user_observation(owner, "coin")
+
+    Application.put_env(:symbrella, :memory_owner_id, owner <> "-different")
+    denied = turn("Where is the coin?", foreign)
+    refute denied.wm_context.reported_location
+    refute denied.response_text =~ "blue box"
+    refute match?(%{realizer: :reported_location},
+      SemanticStrategy.select(%{denied | wm_context: result.wm_context}))
   end
 
   test "only a whole affirmative statement with supported roles can introduce a report" do

@@ -8,13 +8,15 @@ defmodule Core.Brain.WM.Comprehension do
   candidates, grounded facts and recalled episodes keep their existing gates.
 
   Read the last same-session frame before discourse resolution; write the
-  current frame after Core.Comprehension.Summary. No raw sentence is retained
-  in the frame, and no cross-session fallback is permitted.
+  current frame after Core.Comprehension.Summary. Raw prior WM is never shared.
+  An exact owner-scoped episodic report may supply bounded location evidence
+  through the same canonical admission path.
   """
 
   alias Core.Brain.Runtime
   alias Core.Pipeline.Trace
   alias Core.Semantic.Composition
+  alias Core.Semantic.ContextualLocation
   alias Core.Semantic.EpisodicProjection
   alias Core.Semantic.ProvisionalInterpretation
 
@@ -74,7 +76,8 @@ defmodule Core.Brain.WM.Comprehension do
         |> Base.encode16(case: :lower)
 
       context =
-        context_from(si, comprehension)
+        si
+        |> ContextualLocation.enrich_context(context_from(si, comprehension), opts)
         |> Map.put(:turn_sha256, turn_sha256)
 
       id = frame_id(session)

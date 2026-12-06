@@ -902,14 +902,26 @@ defmodule Db.Episode do
       where: fragment("? ->> 'subject' = 'user'", e.meta),
       order_by: [desc: e.inserted_at, desc: e.id],
       limit: 1,
-      select: e.meta
+      select: {e.id, e.sentence, e.meta}
     )
     |> Repo.one()
     |> case do
-      %{"object" => object, "position" => position, "location" => location} = meta
+      {id, sentence, %{"object" => object, "position" => position, "location" => location} = meta}
       when is_binary(object) and is_binary(position) and is_binary(location) ->
-        %{object: object, position: position, location: location,
+        report = %{object: object, position: position, location: location,
           provenance: :user_reported, session_id: Map.get(meta, "session_id")}
+
+        if Map.get(meta, "report_schema") == "bounded_containment_v1" do
+          Map.merge(report, %{
+            report_schema: :bounded_containment_v1,
+            episode_id: id,
+            original_sentence: sentence,
+            source_turn_sha256: Map.get(meta, "source_turn_sha256"),
+            subject_surface: Map.get(meta, "subject_surface")
+          })
+        else
+          report
+        end
 
       _ -> nil
     end
