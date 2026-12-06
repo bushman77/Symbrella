@@ -11,8 +11,8 @@ defmodule Core.Syntax.PosTagger do
   Universal Dependencies English Web Treebank (CC BY-SA 4.0; see NOTICE.md
   and `scripts/build_pos_hmm.py`).
 
-  Shadow only: `attach/1` records `:pos_tags` on the SemanticInput and no
-  consumer reads it. It never chooses dictionary senses, changes tokens or
+  The `attach/1` report remains observational. P-055 independently replays
+  the tagger for bounded finite PP clause corroboration; tags alone are not authoritative. It never chooses dictionary senses, changes tokens or
   writes memory. A bigram tagger cannot see long-range constraints (e.g.
   do-support in "What did the artist draw?" can leave "draw" as a noun);
   structural signatures remain responsible for those.

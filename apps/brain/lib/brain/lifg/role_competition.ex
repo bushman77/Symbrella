@@ -490,6 +490,33 @@ defmodule Brain.LIFG.RoleCompetition do
         _ -> []
       end)
 
+    finite_pp_proposals =
+      Enum.flat_map(signatures, fn
+        %{id: :finite_pp_clause, source: :core_syntax, span: {0, last},
+          roles: %{subject_head: subject, predicate: predicate, preposition: prep,
+            object_head: object}, evidence: evidence}
+        when is_integer(last) and last in 3..7 and is_integer(subject) and
+             is_integer(predicate) and is_integer(prep) and is_integer(object) and
+             is_list(evidence) ->
+          slots = [{subject, "noun", :subject_head}, {predicate, "verb", :predicate},
+            {prep, "preposition", :preposition}]
+          if Enum.sort(Map.keys(tokens)) == Enum.to_list(0..last) and
+               subject in 0..2 and predicate == subject + 1 and prep == predicate + 1 and
+               object == last and object > prep and
+               Enum.all?([:complete_finite_pp_clause, :dictionary_pos_witness,
+                 :attested_finite_morphology, :original_contiguous_surface], &(&1 in evidence)) and
+               witnessed_identity?(cells, tokens, object, "noun") and
+               Enum.all?(slots, fn {i, pos, _} -> witnessed_identity?(cells, tokens, i, pos) end) do
+            Enum.map(slots, fn {i, pos, kind} ->
+              %{token_index: i, pos: pos, role: kind, span: {0, last},
+                frame: :finite_pp_clause, basis: :complete_finite_pp_clause, evidence: evidence}
+            end)
+          else
+            []
+          end
+        _ -> []
+      end)
+
     definition_polite =
       if Enum.any?(definition_proposals, &(&1.role == :predicate)) and
            Map.get(tokens, 0) == "please" and
@@ -604,7 +631,8 @@ defmodule Brain.LIFG.RoleCompetition do
     complete_subjects =
       present_subject_proposals ++
         Enum.filter(question_proposals, &(&1.role == :subject_head)) ++
-        Enum.filter(meaning_proposals, &(&1.role == :nominal_head))
+        Enum.filter(meaning_proposals, &(&1.role == :nominal_head)) ++
+        Enum.filter(finite_pp_proposals, &(&1.role == :subject_head))
 
     {local_proposals, superseded_proposals} =
       Enum.split_with(proposals, fn proposal ->
@@ -618,7 +646,7 @@ defmodule Brain.LIFG.RoleCompetition do
          question_proposals ++
          definition_proposals ++
          definition_polite ++
-         meaning_proposals ++ span_questions ++
+         meaning_proposals ++ span_questions ++ finite_pp_proposals ++
          predicate_proposals ++ nominal_proposals)
       |> Enum.group_by(& &1.token_index)
       |> Enum.sort_by(&elem(&1, 0))
@@ -772,6 +800,10 @@ defmodule Brain.LIFG.RoleCompetition do
       } ->
         local_det == subject - 1 and local_head == subject + 1 and
           first < local_det and last == local_head
+
+      %{role: :subject_head, pos: "noun", token_index: subject,
+        frame: :finite_pp_clause, span: {0, last}} ->
+        local_det == subject - 1 and local_head == subject + 1 and last > local_head
 
       # "the meaning of" has low-frequency alternative readings as
       # determiner + adjective + noun. A complete lexical-request grammar

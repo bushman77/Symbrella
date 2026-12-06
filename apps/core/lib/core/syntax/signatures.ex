@@ -92,6 +92,7 @@ defmodule Core.Syntax.Signatures do
       (definition_imperatives(si, nodes) ++
        definition_request_structures(si, nodes) ++
        definition_span_questions(si, nodes) ++
+       finite_pp_clauses(si, nodes) ++
        wh_aux_questions(si, nodes) ++
        wh_aux_object_questions(si, nodes) ++
        wh_modal_conditional_questions(si, nodes) ++
@@ -537,6 +538,89 @@ defmodule Core.Syntax.Signatures do
   @topic_prepositions MapSet.new(~w(about of for on in at from with to))
   @negation_words MapSet.new(~w(not never))
   @max_question_tokens 64
+
+  @doc "Replay a bounded complete finite clause with a prepositional complement."
+  def finite_pp_clause(%{} = si) do
+    case finite_pp_clauses(si, chart_nodes(si)) do
+      [frame] -> frame
+      _ -> nil
+    end
+  end
+
+  def finite_pp_clause(_), do: nil
+
+  # Independent original-token structure + dictionary morphology. HMM tags
+  # corroborate a possible reading; they cannot invent a POS or a finite verb.
+  # Require HMM agreement for a bare non-plural subject, where the nominal
+  # boundary is otherwise weak. Determined and plural subjects do not rely
+  # on an HMM guess (the tagger can itself mistake a finite verb for a noun).
+  defp finite_pp_clauses(si, nodes) do
+    sentence = Map.get(si, :sentence) || ""
+
+    if length(nodes) in 4..8 and is_binary(sentence) and
+         Regex.match?(~r/\A\s*\p{L}+(?:\s+\p{L}+)*[.!]?\s*\z/u, sentence) and
+         Enum.map(nodes, & &1.index) == Enum.to_list(0..(length(nodes) - 1)) and
+         valid_surface?(nodes) do
+      frames =
+        Enum.flat_map(1..3, fn index ->
+          case Enum.split(nodes, index) do
+            {subject_nodes, [predicate, prep | object_nodes]} ->
+              with {:ok, subject, subject_kind} <- pp_nominal(subject_nodes),
+                   {:ok, object, _} <- pp_nominal(object_nodes),
+                   true <- pos?(predicate, "verb") and not be_form?(predicate),
+                   true <- pos?(prep, "preposition"),
+                   true <- form?(predicate, :simple_past) or
+                     (predicate.finite_present_verb? and not subject.plural_noun?) or
+                     (subject.plural_noun? and predicate.base_present_verb?) do
+                tags = Core.Syntax.PosTagger.tag_si(si) |> Map.new(&{&1.token_index, &1.tag})
+                agreement? = Map.get(tags, subject.index) == "noun" and
+                  Map.get(tags, predicate.index) == "verb" and
+                  Map.get(tags, prep.index) == "preposition"
+
+                if subject_kind == :determined or subject.plural_noun? or agreement? do
+                  evidence = [:complete_finite_pp_clause, :dictionary_pos_witness,
+                    :attested_finite_morphology, :original_contiguous_surface]
+                  evidence = if agreement?, do: evidence ++ [:hmm_role_agreement], else: evidence
+
+                  [signature(:finite_pp_clause, {0, object.index},
+                    %{subject_head: subject.index, predicate: predicate.index,
+                      preposition: prep.index, object_head: object.index},
+                    %{subject_head: [:pos_noun], predicate: [:pos_verb],
+                      preposition: [:pos_preposition], object_head: [:pos_noun]}, evidence)]
+                else
+                  []
+                end
+              else
+                _ -> []
+              end
+            _ -> []
+          end
+        end)
+
+      # Do not turn multiple competing complete parses into one authoritative
+      # structure by selecting whichever happened to be enumerated first.
+      if length(frames) == 1, do: frames, else: []
+    else
+      []
+    end
+  end
+
+  defp pp_nominal([head]) do
+    if pos?(head, "noun"), do: {:ok, head, :bare}, else: :error
+  end
+
+  defp pp_nominal([det, head]) do
+    if MapSet.member?(@determiners, det.word) and pos?(det, "determiner") and
+         pos?(head, "noun"), do: {:ok, head, :determined}, else: :error
+  end
+
+  defp pp_nominal([det, modifier, head]) do
+    if MapSet.member?(@determiners, det.word) and pos?(det, "determiner") and
+         pos?(modifier, "adjective") and pos?(head, "noun"),
+      do: {:ok, head, :determined}, else: :error
+  end
+
+  defp pp_nominal(_), do: :error
 
   defp wh_aux_questions(si, nodes) do
     sentence = Map.get(si, :sentence) || ""

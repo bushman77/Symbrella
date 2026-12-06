@@ -75,7 +75,7 @@ defmodule Symbrella.BenchmarkLIFGSenses do
     {opts, rest, errors} =
       OptionParser.parse(argv,
         strict: [sentence: :string, word: :string, gold: :string, help: :boolean,
-                 grammar_weight: :float, sense_focus: :boolean, p054: :boolean, structural_pos: :boolean]
+                 grammar_weight: :float, sense_focus: :boolean, p054: :boolean, p055: :boolean, structural_pos: :boolean]
       )
 
     if errors != [] or rest != [] do
@@ -84,7 +84,7 @@ defmodule Symbrella.BenchmarkLIFGSenses do
     end
 
     if opts[:help] do
-      IO.puts("Usage: mix run scripts/benchmark_lifg_senses.exs [--sentence TEXT --word WORD | --gold FILE] [--grammar-weight FLOAT] [--no-sense-focus] [--p054] [--no-structural-pos]")
+      IO.puts("Usage: mix run scripts/benchmark_lifg_senses.exs [--sentence TEXT --word WORD | --gold FILE] [--grammar-weight FLOAT] [--no-sense-focus] [--p054] [--p055] [--no-structural-pos]")
     else
       cases = cases(opts)
       IO.puts("\n=== Current production LIFG word-sense evaluation ===")
@@ -139,6 +139,17 @@ defmodule Symbrella.BenchmarkLIFGSenses do
 
       opts[:sentence] || opts[:word] ->
         raise ArgumentError, "Supply both --sentence and --word"
+
+      opts[:p055] ->
+        @cases ++ @p054_cases ++ [
+          %{sentence: "The bat flies through the cave.", word: "bat", expected_pos: "noun", meaning: "flying mammal; preserve separate predicate"},
+          %{sentence: "The bat flies through the cave.", word: "flies", expected_pos: "verb", meaning: "finite flight predicate"},
+          %{sentence: "The bat sleeps during the day.", word: "sleeps", expected_pos: "verb", meaning: "finite sleep predicate"},
+          %{sentence: "The bat hunts insects at night.", word: "bat", expected_pos: "noun", meaning: "flying mammal"},
+          %{sentence: "The bat flies swarm through caves.", word: "flies", expected_pos: "noun", meaning: "plural bat fly; legitimate nominal phrase"},
+          %{sentence: "The dog ran across the field.", word: "ran", expected_pos: "verb", meaning: "finite movement predicate"},
+          %{sentence: "The crane stood beside the lake.", word: "crane", expected_pos: "noun", meaning: "bird (not unambiguous)"}
+        ]
 
       opts[:p054] ->
         @cases ++ @p054_cases

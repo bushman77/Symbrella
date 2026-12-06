@@ -149,6 +149,11 @@ defmodule Brain.LIFG.ContextFit do
     # from other tokens' leading dictionary glosses that are NOT already
     # literal sentence context may add evidence at half the incremental
     # strength of a literal match. Absent/empty option => byte-identical.
+    morphology = Keyword.get(opts, :predicate_morphology)
+    morphology_cue = morphology_match(morphology, context, evidence, target)
+    neighbors = List.wrap(Keyword.get(opts, :neighbor_context, []))
+    neighbors = if is_binary(morphology_cue), do: [morphology_cue | neighbors], else: neighbors
+
     {component_scores, neighbor_gloss_matches} =
       apply_neighbor_context(
         component_scores,
@@ -157,7 +162,7 @@ defmodule Brain.LIFG.ContextFit do
         context,
         target,
         weights,
-        Keyword.get(opts, :neighbor_context, [])
+        neighbors
       )
 
     contributions =
@@ -193,6 +198,11 @@ defmodule Brain.LIFG.ContextFit do
       antonym_matches: overlap(context, evidence.antonyms)
     }
     |> maybe_put_neighbor_matches(neighbor_gloss_matches)
+    |> then(fn report ->
+      if is_binary(morphology_cue),
+        do: Map.put(report, :predicate_morphology, Map.put(morphology, :matched_form, morphology_cue)),
+        else: report
+    end)
   end
 
   def explain(_sentence, _target, _candidate, _opts) do
@@ -208,6 +218,83 @@ defmodule Brain.LIFG.ContextFit do
       antonym_matches: []
     }
   end
+
+  @doc """
+  Dictionary-attested finite predicate roots, scoped only to the subject
+  of a supported complete clause. Never infer a root from spelling alone,
+  and never use the selected dictionary winner as its own evidence.
+  """
+  def predicate_morphology(%{} = si) do
+    roles = case Map.get(si, :role_competition) do
+      %{source: :core_syntax_and_attested_dictionary_pos, roles: roles} when is_map(roles) -> roles
+      _ -> %{}
+    end
+
+    tokens = Map.get(si, :tokens, []) |> List.wrap()
+    cells = Map.get(si, :active_cells, []) |> List.wrap()
+
+    Enum.reduce(roles, %{}, fn
+      {subject, %{status: :supported, role: :subject_head, pos: "noun",
+        basis: :complete_finite_pp_clause, span: span}}, acc ->
+        case Map.get(roles, subject + 1) do
+          %{status: :supported, pos: "verb", role: :predicate,
+            basis: :complete_finite_pp_clause, span: ^span} ->
+            surface = Enum.find_value(tokens, fn token ->
+              if Map.get(token, :index) == subject + 1 and Map.get(token, :n, 1) == 1,
+                do: Map.get(token, :phrase)
+            end)
+            word = if is_binary(surface), do: String.downcase(String.trim(surface)), else: nil
+            witnesses = cells |> Enum.flat_map(&finite_root(&1, word))
+            case witnesses |> Enum.map(& &1.root) |> Enum.uniq() do
+              [root] ->
+                Map.put(acc, subject, %{source: :dictionary_finite_form_of,
+                  predicate_index: subject + 1, root: root,
+                  sense_ids: witnesses |> Enum.map(& &1.id) |> Enum.uniq()})
+              _ -> acc
+            end
+          _ -> acc
+        end
+      _, acc -> acc
+    end)
+  end
+
+  def predicate_morphology(_), do: %{}
+
+  defp finite_root(%{} = cell, word) when is_binary(word) do
+    id = Safe.get(cell, :id)
+    tags = Safe.get(cell, :semantic_atoms, []) |> List.wrap()
+    gloss = Safe.get(cell, :definition) || ""
+    if is_binary(id) and String.starts_with?(id, word <> "|verb|") and
+         "tag:form-of" in tags and is_binary(gloss) do
+      case Regex.run(~r/\b(?:simple past(?: and past participle)?|third-person singular simple present indicative) of (\p{L}+)\s*[.]?\s*$/iu, gloss) do
+        [_, root] -> [%{root: String.downcase(root), id: id}]
+        _ -> []
+      end
+    else
+      []
+    end
+  end
+
+  defp finite_root(_, _), do: []
+
+  # One derived cue maximum, at the existing half-weight neighbour strength.
+  # Match the root or a transparent -ing comparison spelling to THIS gloss.
+  # Do not count both forms or expand when a literal match already exists.
+  defp morphology_match(%{source: :dictionary_finite_form_of, root: root},
+         context, evidence, target) when is_binary(root) do
+    forms = [root, root <> "ing"] |> Enum.uniq()
+    excluded = MapSet.new(raw_tokens(target))
+    if Enum.any?(forms, &MapSet.member?(context, &1)) do
+      nil
+    else
+      Enum.find(forms, fn term ->
+        String.length(term) >= 3 and not MapSet.member?(excluded, term) and
+          MapSet.member?(evidence.definition, term)
+      end)
+    end
+  end
+
+  defp morphology_match(_, _, _, _), do: nil
 
   @max_neighbor_terms 40
 

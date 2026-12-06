@@ -121,6 +121,7 @@ defmodule Brain.LIFG.GrammarEvidence do
                :meaning_request_nominal_head,
                :meaning_request_preposition,
                :meaning_question_predicate,
+               :complete_finite_pp_clause,
                :definition_imperative_object,
                :plural_present_predicate,
                :finite_present_svo_predicate,
@@ -213,6 +214,10 @@ defmodule Brain.LIFG.GrammarEvidence do
                    :meaning_question_predicate
                  ] ->
               [:complete_lexical_request, :dictionary_pos_witness, :bounded_grammatical_role]
+
+            :complete_finite_pp_clause ->
+              [:complete_finite_pp_clause, :dictionary_pos_witness,
+                :attested_finite_morphology, :original_contiguous_surface]
 
             :plural_present_predicate ->
               [

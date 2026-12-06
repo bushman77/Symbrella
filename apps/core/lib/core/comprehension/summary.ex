@@ -131,6 +131,7 @@ defmodule Core.Comprehension.Summary do
 
     stats = Map.put(stats, :unresolved_content, length(unresolved))
     reasons = degradation_reasons(stats, choices)
+      |> maybe_reason(finite_clause_conflict?(si, choices), :unresolved_finite_clause_roles)
     degraded? = reasons != []
 
     # A plural reference is licensed by the immediately preceding same-session
@@ -295,6 +296,28 @@ defmodule Core.Comprehension.Summary do
 
       {Enum.reverse(strong), Enum.reverse(weak), stats}
     end)
+  end
+
+  # High lexical scores cannot hide a missing independently supported
+  # subject or finite predicate. A verb MWE anchored at the predicate is
+  # allowed; a noun MWE absorbing the predicate is not.
+  defp finite_clause_conflict?(si, choices) do
+    case Map.get(si, :role_competition) do
+      %{source: :core_syntax_and_attested_dictionary_pos, roles: roles} when is_map(roles) ->
+        Enum.any?(roles, fn
+          {index, %{status: :supported, basis: :complete_finite_pp_clause,
+            role: kind, pos: pos}} when kind in [:subject_head, :predicate] ->
+            not Enum.any?(choices, fn choice ->
+              Map.get(choice, :token_index) == index and
+                case String.split(Map.get(choice, :id) || "", "|", parts: 3) do
+                  [_, ^pos, _] -> true
+                  _ -> false
+                end
+            end)
+          _ -> false
+        end)
+      _ -> false
+    end
   end
 
   defp degradation_reasons(%{total: 0}, _choices), do: [:no_lifg_choices]

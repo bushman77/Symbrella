@@ -14,8 +14,18 @@ defmodule Core.Syntax.RoleCompetition do
     predicate_proposals = Core.Syntax.PredicateEvidence.detect(si)
     nominal = Core.Syntax.NominalEvidence.detect(si)
 
+    # Replay the new complete clause against original tokens and dictionary
+    # morphology before any live role proposal is handed to Brain.
+    signatures = List.wrap(Map.get(si, :sentence_signatures))
+    fresh = if Enum.any?(signatures, &match?(%{id: :finite_pp_clause}, &1)),
+      do: Core.Syntax.Signatures.finite_pp_clause(si), else: nil
+    valid = Enum.reject(signatures, fn signature ->
+      match?(%{id: :finite_pp_clause}, signature) and signature != fresh
+    end)
+
     adjudicated =
       si
+      |> Map.put(:sentence_signatures, valid)
       |> Map.put(:predicate_proposals, predicate_proposals)
       |> Map.put(:nominal_proposals, nominal.proposals)
       |> Brain.LIFG.RoleCompetition.resolve()

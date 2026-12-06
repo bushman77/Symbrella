@@ -585,6 +585,7 @@ defmodule Brain.LIFG.Stage1 do
       ctx
       |> Map.put(:grammar_context, grammar_context)
       |> Map.put(:neighbor_glosses, neighbor_glosses(tokens, ctx))
+      |> Map.put(:predicate_morphology, ContextFit.predicate_morphology(Map.get(ctx, :si, %{})))
 
     acc0 = %{
       choices: [],
@@ -713,10 +714,10 @@ defmodule Brain.LIFG.Stage1 do
 
             context_report =
               if SenseFocus.evaluate_context?(focus, c) do
-                case neighbor_context_for(ctx, tok_index, token_phrase, c, pos) do
-                  [] -> ContextFit.explain(ctx.sent, token_phrase, c)
-                  nb -> ContextFit.explain(ctx.sent, token_phrase, c, neighbor_context: nb)
-                end
+                ContextFit.explain(ctx.sent, token_phrase, c,
+                  neighbor_context: neighbor_context_for(ctx, tok_index, token_phrase, c, pos),
+                  predicate_morphology: if(pos == "noun" and not token_mwe?,
+                    do: Map.get(ctx.predicate_morphology, tok_index), else: nil))
               else
                 nil
               end
