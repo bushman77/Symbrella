@@ -136,7 +136,13 @@ defmodule SymbrellaWeb.BrainRuntime do
     end
   end
 
+  @doc "Compact read-only visual diagnostics with a bounded runtime read."
+  def visual_snapshot, do: SymbrellaWeb.VisualTelemetry.snapshot()
+  def visual_snapshot(at_ms), do: SymbrellaWeb.VisualTelemetry.snapshot(at_ms)
+
   @spec region_snapshot(atom()) :: map()
+  def region_snapshot(:visual_cortex), do: visual_snapshot()
+
   def region_snapshot(region_key) when is_atom(region_key) do
     case region_state(region_key) do
       {:ok, snapshot} -> snapshot
@@ -147,6 +153,9 @@ defmodule SymbrellaWeb.BrainRuntime do
   def region_snapshot(_), do: %{}
 
   @spec region_status(atom()) :: map()
+  def region_status(:visual_cortex),
+    do: base_status_from_process(Brain.Visual.Cortex, :visual_cortex)
+
   def region_status(region_key) when is_atom(region_key) do
     region_key
     |> RegionRegistry.process_for()

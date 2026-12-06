@@ -115,6 +115,29 @@ defmodule SymbrellaWeb.BrainLive do
       <div id="brain-report-root">
         {BrainHTML.brain(assigns)}
 
+        <section id="brain-visual-telemetry"
+          data-brain-report-section="Visual Sensory Telemetry"
+          class="mx-4 my-5 rounded-xl border border-cyan-400/25 bg-zinc-950 p-4 text-zinc-100 sm:mx-6">
+          <div class="flex items-center justify-between gap-3">
+            <h2 class="text-lg font-semibold text-cyan-200">Visual cortex</h2>
+            <button id="select-visual-cortex" type="button" phx-click="select-region"
+              phx-value-region="visual_cortex" class="rounded-lg border border-cyan-400/25 px-3 py-2 text-sm">
+              Inspect region
+            </button>
+          </div>
+          <p class="mt-1 text-sm text-zinc-400">
+            Latest completed sensory sample. Pixel measurements are not neuron activation,
+            object recognition or proof of current camera connectivity. Stale samples remain labeled.
+          </p>
+          <dl class="mt-3 grid grid-cols-1 gap-2 text-sm sm:grid-cols-2">
+            <div :for={{label, value} <- SymbrellaWeb.VisualTelemetry.rows(assigns[:visual_telemetry] || %{})}
+              class="min-w-0 rounded border border-white/10 p-2">
+              <dt class="text-zinc-400">{label}</dt>
+              <dd class="break-words font-medium">{value}</dd>
+            </div>
+          </dl>
+        </section>
+
         <section id="brain-social-activity"
           data-brain-report-section="Social Cognitive Processing"
           class="mx-4 my-5 rounded-xl border border-cyan-400/25 bg-zinc-950 p-4 text-zinc-100 sm:mx-6">
@@ -236,7 +259,7 @@ defmodule SymbrellaWeb.BrainLive do
   @impl true
   def handle_params(params, _uri, socket) do
     socket =
-      case Map.get(params, "r") do
+      case Map.get(params, "r") || Map.get(params, "region") do
         nil ->
           socket
 
@@ -569,6 +592,7 @@ defmodule SymbrellaWeb.BrainLive do
   defp refresh_selected(socket) do
     selected = socket.assigns[:selected] || default_selected()
     {snapshot, status} = fetch_snapshot_and_status(selected)
+    visual = if selected == :visual_cortex, do: snapshot, else: BrainRuntime.visual_snapshot()
 
     self_portrait = fetch_self_portrait()
     self_model = fetch_self_model()
@@ -581,6 +605,7 @@ defmodule SymbrellaWeb.BrainLive do
 
     socket
     |> assign(:snapshot, snapshot)
+    |> assign(:visual_telemetry, visual)
     |> assign(:clock, BrainRuntime.cycle_snapshot())
     |> assign(:region_status, status)
     |> assign(:self_portrait, self_portrait)
