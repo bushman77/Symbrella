@@ -646,6 +646,13 @@ defmodule Db.Episode do
       "position",
       :location,
       "location",
+      # Bounded provenance for owner-scoped containment recollection.
+      :report_schema,
+      "report_schema",
+      :subject_surface,
+      "subject_surface",
+      :source_turn_sha256,
+      "source_turn_sha256",
       :session_id,
       "session_id",
       :provenance,
