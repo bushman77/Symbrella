@@ -192,8 +192,8 @@ defmodule SymbrellaWeb.HomeLive do
            cancelled_ref: task.ref,
            pending_task: nil,
            pending_user_turn: nil,
-
-           pending_visual_context: nil,           message_text_by_id: Map.put(socket.assigns.message_text_by_id, bot_id, bot_text),
+           pending_visual_context: nil,
+           message_text_by_id: Map.put(socket.assigns.message_text_by_id, bot_id, bot_text),
            explain_by_id: Map.put(socket.assigns.explain_by_id, bot_id, payload)
          )
          |> stream_insert(:messages, stopped)
@@ -354,8 +354,8 @@ defmodule SymbrellaWeb.HomeLive do
         bot_typing: false,
         pending_task: nil,
         pending_user_turn: nil,
-
-        pending_visual_context: nil,        message_text_by_id: Map.put(socket.assigns.message_text_by_id, bot_id, explain_text),
+        pending_visual_context: nil,
+        message_text_by_id: Map.put(socket.assigns.message_text_by_id, bot_id, explain_text),
         explain_by_id: Map.put(socket.assigns.explain_by_id, bot_id, explain_payload)
       )
       |> stream_insert(:messages, bot)
@@ -404,8 +404,8 @@ defmodule SymbrellaWeb.HomeLive do
            bot_typing: false,
            pending_task: nil,
            pending_user_turn: nil,
-
-           pending_visual_context: nil,           message_text_by_id: Map.put(socket.assigns.message_text_by_id, bot_id, bot_text),
+           pending_visual_context: nil,
+           message_text_by_id: Map.put(socket.assigns.message_text_by_id, bot_id, bot_text),
            explain_by_id: Map.put(socket.assigns.explain_by_id, bot_id, payload)
          )
          |> stream_insert(:messages, msg)
