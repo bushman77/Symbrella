@@ -568,7 +568,8 @@ defmodule Core.Syntax.Signatures do
               with {:ok, subject, subject_kind} <- pp_nominal(subject_nodes),
                    {:ok, object, _} <- pp_nominal(object_nodes),
                    true <- pos?(predicate, "verb") and not be_form?(predicate),
-                   true <- pos?(prep, "preposition"),
+                   true <- pos?(prep, "preposition") and
+                     not (MapSet.member?(@determiners, prep.word) and pos?(prep, "determiner")),
                    true <- form?(predicate, :simple_past) or
                      (predicate.finite_present_verb? and not subject.plural_noun?) or
                      (subject.plural_noun? and predicate.base_present_verb?) do

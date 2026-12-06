@@ -148,6 +148,33 @@ defmodule Brain.LIFG.RelationalFeedback do
     end
   end
 
+  @doc "Evaluate replayed, resolved modifier–head candidate pairs."
+  def conceptual(si, replayed_signatures, opts) when is_list(replayed_signatures) do
+    edges = structural_edges(si)
+    original = List.wrap(Map.get(si, :sentence_signatures))
+    pairs =
+      replayed_signatures
+      |> Enum.flat_map(fn
+        %{id: :noun_phrase, source: :core_syntax, span: {first, last},
+          roles: %{determiner: det, modifier: modifier, head: head},
+          required_features: %{determiner: [:pos_determiner],
+            modifier: [:pos_adjective], head: [:pos_noun]}} = sig
+        when is_integer(first) and is_integer(last) and is_integer(det) and
+             is_integer(modifier) and is_integer(head) ->
+          if sig in original and det == first and modifier == first + 1 and
+               head == last and head == modifier + 1 and
+               Enum.any?(edges, fn e -> e.relation == :nominal_modifier and
+                 e.target_index == head and e.partner_index == modifier and e.span == sig.span end) do
+            [%{modifier: modifier, head: head, span: sig.span}]
+          else
+            []
+          end
+        _ -> []
+      end)
+      |> Enum.uniq()
+    Brain.LIFG.ConceptualCompatibility.evaluate(si, pairs, opts)
+  end
+
   @doc "Extract only relationships whose indices match both Syntax and ATL."
   @spec structural_edges(map()) :: [map()]
   def structural_edges(%{} = si) do

@@ -26,18 +26,46 @@ defmodule Core.LIFG.RelationalFeedback do
         []
       end
 
+    nominal? = Enum.any?(List.wrap(Map.get(si, :sentence_signatures)), fn
+      %{id: :noun_phrase, source: :core_syntax,
+        required_features: %{modifier: [:pos_adjective]}} -> true
+      _ -> false
+    end)
+    replayed = if nominal? and Keyword.get(opts, :conceptual?, true),
+      do: Core.Syntax.Signatures.detect(si), else: []
+    conceptual = LIFG.conceptual(si, replayed, opts)
+
     report =
       report
+      |> Map.put(:conceptual_competition, conceptual)
+      |> Map.put(:predicate_morphology, Brain.LIFG.ContextFit.predicate_morphology(si))
       |> Map.put(:structural_decisions, structural)
       |> Map.put(:structural_recommended_changes, Enum.count(structural, & &1.revision?))
 
     revisions =
       if apply? do
-        (structural ++ report.decisions)
-        |> Enum.filter(&(&1.revision? == true))
-        |> Enum.filter(&can_revise?(si, &1))
-        |> Enum.uniq_by(& &1.token_index)
-        |> Enum.take(4)
+        priority = structural |> Enum.filter(&(&1.revision? == true))
+          |> Enum.filter(&can_revise?(si, &1)) |> Enum.uniq_by(& &1.token_index) |> Enum.take(4)
+        reserved = MapSet.new(Enum.map(priority, & &1.token_index))
+        {joint, protected} =
+          conceptual.edges
+          |> Enum.reduce({[], reserved}, fn edge, {accepted, protected} ->
+            proposals = edge.decisions
+            indices = MapSet.new([edge.modifier, edge.head])
+            if proposals != [] and MapSet.disjoint?(indices, protected) and
+                 length(priority) + length(accepted) + length(proposals) <= 4 and
+                 Enum.all?(proposals, &can_revise?(si, &1)) do
+              {accepted ++ proposals, MapSet.union(protected, indices)}
+            else
+              {accepted, protected}
+            end
+          end)
+        remaining = report.decisions
+          |> Enum.filter(&(&1.revision? == true and not MapSet.member?(protected, &1.token_index)))
+          |> Enum.filter(&can_revise?(si, &1))
+          |> Enum.uniq_by(& &1.token_index)
+          |> Enum.take(4 - length(priority) - length(joint))
+        priority ++ joint ++ remaining
       else
         []
       end
@@ -167,7 +195,8 @@ defmodule Core.LIFG.RelationalFeedback do
             |> Enum.sort(:desc)
 
           structural? = Map.get(decision, :kind) == :structural_pos_revision
-          margin = if structural?, do: 0.0, else: max(first - second, 0.0)
+          conceptual? = Map.get(decision, :kind) == :conceptual_pair_revision
+          margin = if structural? or conceptual?, do: 0.0, else: max(first - second, 0.0)
 
           choice
           |> then(fn revised ->
@@ -183,7 +212,17 @@ defmodule Core.LIFG.RelationalFeedback do
               |> Map.drop([:semantic_control, :usage_register, :spatial_pp,
                 :sense_focus, :definition_context_evidence])
             else
-              revised
+              if conceptual? do
+                revised
+                |> Map.put(:conceptual_revision, %{from: decision.selected_id,
+                  pair_indices: decision.pair_indices, joint_score: decision.joint_score,
+                  probability_kind: :unchanged_lexical_prior, exact_sense_verified?: false})
+                |> Map.put(:alt_ids, Map.keys(decision.posterior) -- [decision.proposed_id])
+                |> Map.drop([:semantic_control, :usage_register, :spatial_pp,
+                  :sense_focus, :definition_context_evidence])
+              else
+                revised
+              end
             end
           end)
           |> Map.put(:id, decision.proposed_id)

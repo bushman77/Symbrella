@@ -75,7 +75,7 @@ defmodule Symbrella.BenchmarkLIFGSenses do
     {opts, rest, errors} =
       OptionParser.parse(argv,
         strict: [sentence: :string, word: :string, gold: :string, help: :boolean,
-                 grammar_weight: :float, sense_focus: :boolean, p054: :boolean, p055: :boolean, structural_pos: :boolean]
+                 grammar_weight: :float, sense_focus: :boolean, p054: :boolean, p055: :boolean, p056: :boolean, conceptual: :boolean, structural_pos: :boolean]
       )
 
     if errors != [] or rest != [] do
@@ -84,7 +84,7 @@ defmodule Symbrella.BenchmarkLIFGSenses do
     end
 
     if opts[:help] do
-      IO.puts("Usage: mix run scripts/benchmark_lifg_senses.exs [--sentence TEXT --word WORD | --gold FILE] [--grammar-weight FLOAT] [--no-sense-focus] [--p054] [--p055] [--no-structural-pos]")
+      IO.puts("Usage: mix run scripts/benchmark_lifg_senses.exs [--sentence TEXT --word WORD | --gold FILE] [--grammar-weight FLOAT] [--no-sense-focus] [--p054] [--p055] [--p056] [--no-conceptual] [--no-structural-pos]")
     else
       cases = cases(opts)
       IO.puts("\n=== Current production LIFG word-sense evaluation ===")
@@ -140,7 +140,7 @@ defmodule Symbrella.BenchmarkLIFGSenses do
       opts[:sentence] || opts[:word] ->
         raise ArgumentError, "Supply both --sentence and --word"
 
-      opts[:p055] ->
+      opts[:p055] || opts[:p056] ->
         @cases ++ @p054_cases ++ [
           %{sentence: "The bat flies through the cave.", word: "bat", expected_pos: "noun", meaning: "flying mammal; preserve separate predicate"},
           %{sentence: "The bat flies through the cave.", word: "flies", expected_pos: "verb", meaning: "finite flight predicate"},
@@ -149,7 +149,15 @@ defmodule Symbrella.BenchmarkLIFGSenses do
           %{sentence: "The bat flies swarm through caves.", word: "flies", expected_pos: "noun", meaning: "plural bat fly; legitimate nominal phrase"},
           %{sentence: "The dog ran across the field.", word: "ran", expected_pos: "verb", meaning: "finite movement predicate"},
           %{sentence: "The crane stood beside the lake.", word: "crane", expected_pos: "noun", meaning: "bird (not unambiguous)"}
-        ]
+        ] ++ if(opts[:p056], do: [
+          %{sentence: "The dog ran across the grassy field.", word: "field", expected_pos: "noun", meaning: "physical terrain"},
+          %{sentence: "The scientist works in the field of biology.", word: "field", expected_pos: "noun", meaning: "academic discipline; MWE conflict remains diagnostic"},
+          %{sentence: "That man is a cowardly dog.", word: "dog", expected_pos: "noun", meaning: "figurative person"},
+          %{sentence: "The dog chased the cat.", word: "cat", expected_pos: "noun", meaning: "feline; later predicate-argument phase"},
+          %{sentence: "The painted vessel stood by the wall.", word: "vessel", expected_pos: "noun", meaning: "physical vessel; exact type ambiguous"},
+          %{sentence: "A wooden case stood on the table.", word: "case", expected_pos: "noun", meaning: "physical container"},
+          %{sentence: "The abstract case remains open.", word: "case", expected_pos: "noun", meaning: "abstract matter; exact meaning ambiguous"}
+        ], else: [])
 
       opts[:p054] ->
         @cases ++ @p054_cases
@@ -194,7 +202,8 @@ defmodule Symbrella.BenchmarkLIFGSenses do
         # Isolate lexical comparisons from transient carryover between cases.
         neuron_activation?: false,
         lifg_opts: lifg_opts,
-        lifg_relational_feedback_opts: [structural_pos?: Keyword.get(opts, :structural_pos, true)]
+        lifg_relational_feedback_opts: [structural_pos?: Keyword.get(opts, :structural_pos, true),
+           conceptual?: Keyword.get(opts, :conceptual, true)]
       )
 
     target_indices =
@@ -226,6 +235,13 @@ defmodule Symbrella.BenchmarkLIFGSenses do
 
       structural = Map.get(si.lifg_feedback || %{}, :structural_decisions, [])
       if structural != [], do: IO.inspect(structural, label: "P-054 structural reanalysis")
+      if opts[:p056] do
+        feedback = si.lifg_feedback || %{}
+        IO.inspect(Map.get(feedback, :predicate_morphology), label: "P-055 finite morphology witnesses")
+        IO.inspect(Map.get(feedback, :conceptual_competition), label: "P-056 conceptual competition",
+          pretty: true, width: 115, limit: :infinity)
+        IO.inspect(Map.get(feedback, :applied_revisions), label: "Applied feedback revisions")
+      end
 
       final_id = if is_map(final), do: Map.get(final, :id), else: nil
       raw_id = if is_map(report), do: Map.get(report, :raw_winner), else: nil
@@ -414,9 +430,26 @@ defmodule Symbrella.BenchmarkLIFGSenses do
           true -> :incorrect
         end
 
+      canonical =
+        case covering_semantic_choices do
+          [mwe] -> mwe.id
+          [] -> Enum.find_value(List.wrap(si.semantic_choices), fn c ->
+            if Map.get(c, :token_index) == index, do: Map.get(c, :id)
+          end)
+          _ -> nil
+        end
+      canonical_grade = cond do
+        not is_binary(expected_pos) -> :not_labeled
+        is_nil(canonical) -> :no_canonical_choice
+        sense_pos(canonical) == expected_pos -> :correct
+        true -> :incorrect
+      end
+
       IO.puts("\n--- #{sentence} ---")
       IO.inspect(%{
         target: word, index: index, intended_meaning: item.meaning,
+        canonical_winner: canonical, canonical_pos_result: canonical_grade,
+        canonical_mwe_covered?: covering_semantic_choices != [],
         expected_pos: expected_pos, pos_result: pos_grade,
         expected_id: expected_id, exact_sense_result: grade,
         stage1_winner: raw_id, final_winner: final_id,
@@ -453,7 +486,8 @@ defmodule Symbrella.BenchmarkLIFGSenses do
         IO.puts("No final unigram choice. See MWE coverage/decisions; this case is not a valid POS decision.")
       end
 
-      %{grade: grade, pos_grade: pos_grade,
+      %{grade: grade, pos_grade: pos_grade, canonical_grade: canonical_grade,
+        canonical_mwe_covered?: covering_semantic_choices != [],
         context_focus: if(is_map(final), do: Map.get(final, :sense_focus), else: nil),
         note: if(is_nil(report), do: :raw_audit_missing)}
     end
@@ -474,6 +508,9 @@ defmodule Symbrella.BenchmarkLIFGSenses do
       exact_sense_accuracy:
         if(reviewed == [], do: :not_measured,
           else: Enum.count(reviewed, &(&1.grade == :correct)) / length(reviewed)),
+      canonical_pos_scored: Enum.count(results, &(Map.get(&1, :canonical_grade) in [:correct, :incorrect])),
+      canonical_pos_correct: Enum.count(results, &(Map.get(&1, :canonical_grade) == :correct)),
+      canonical_mwe_covered_targets: Enum.count(results, &(Map.get(&1, :canonical_mwe_covered?) == true)),
       pos_selections_scored: length(pos),
       pos_correct: Enum.count(pos, &(&1.pos_grade == :correct)),
       pos_accuracy_among_selected:

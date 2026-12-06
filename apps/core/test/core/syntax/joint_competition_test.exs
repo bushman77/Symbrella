@@ -99,6 +99,25 @@ defmodule Core.Syntax.JointCompetitionTest do
     end
   end
 
+  test "article alternatives cannot manufacture a finite PP out of a transitive clause" do
+    cells = [cell("the", "determiner"), cell("the", "preposition"),
+      cell("light", "noun"), cell("filled", "verb", @past, "simple past of fill"),
+      cell("room", "noun")]
+    si = fixture(~w(the light filled the room), cells, [])
+    assert Signatures.finite_pp_clause(si) == nil
+    refute Enum.any?(si.sentence_signatures, &(&1.id == :finite_pp_clause))
+    assert ContextFit.predicate_morphology(si) == %{}
+  end
+
+  test "morphology accepts a compatible independently supported predicate basis" do
+    si = fixture(~w(the bat flew through the cave),
+      bat_cells("flew", "(form-of, past) simple past of fly", @past), [])
+    predicate = si.role_competition.roles[2]
+    roles = Map.put(si.role_competition.roles, 2, %{predicate | basis: :finite_past_svo_predicate, span: {2, 2}})
+    si = %{si | role_competition: %{si.role_competition | roles: roles}}
+    assert %{1 => %{root: "fly"}} = ContextFit.predicate_morphology(si)
+  end
+
   test "no finite witness means no new clause, MWE rejection or morphological cue" do
     si = fixture(~w(the bat flies through the cave),
       bat_cells("flies", "", []), [])

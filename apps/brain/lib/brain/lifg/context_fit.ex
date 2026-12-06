@@ -237,20 +237,27 @@ defmodule Brain.LIFG.ContextFit do
       {subject, %{status: :supported, role: :subject_head, pos: "noun",
         basis: :complete_finite_pp_clause, span: span}}, acc ->
         case Map.get(roles, subject + 1) do
-          %{status: :supported, pos: "verb", role: :predicate,
-            basis: :complete_finite_pp_clause, span: ^span} ->
+          %{status: :supported, pos: "verb", role: :predicate, span: predicate_span} ->
+            # Compatible finite-predicate proposals can have different bases.
+            if compatible_predicate_span?(span, predicate_span, subject + 1) do
             surface = Enum.find_value(tokens, fn token ->
               if Map.get(token, :index) == subject + 1 and Map.get(token, :n, 1) == 1,
                 do: Map.get(token, :phrase)
             end)
             word = if is_binary(surface), do: String.downcase(String.trim(surface)), else: nil
-            witnesses = cells |> Enum.flat_map(&finite_root(&1, word))
+            buckets = Map.get(si, :sense_candidates) || %{}
+            candidates = Map.get(buckets, subject + 1) ||
+              Map.get(buckets, Integer.to_string(subject + 1)) || []
+            witnesses = (cells ++ List.wrap(candidates)) |> Enum.flat_map(&finite_root(&1, word))
             case witnesses |> Enum.map(& &1.root) |> Enum.uniq() do
               [root] ->
                 Map.put(acc, subject, %{source: :dictionary_finite_form_of,
                   predicate_index: subject + 1, root: root,
-                  sense_ids: witnesses |> Enum.map(& &1.id) |> Enum.uniq()})
+                  sense_ids: witnesses |> Enum.map(& &1.id) |> Enum.uniq() |> Enum.sort()})
               _ -> acc
+            end
+            else
+              acc
             end
           _ -> acc
         end
@@ -260,12 +267,21 @@ defmodule Brain.LIFG.ContextFit do
 
   def predicate_morphology(_), do: %{}
 
+  defp compatible_predicate_span?({first, last}, {pfirst, plast}, index)
+       when is_integer(first) and is_integer(last) and is_integer(pfirst) and
+            is_integer(plast) do
+    first <= pfirst and pfirst <= index and index <= plast and plast <= last
+  end
+
+  defp compatible_predicate_span?(_, _, _), do: false
+
   defp finite_root(%{} = cell, word) when is_binary(word) do
     id = Safe.get(cell, :id)
     tags = Safe.get(cell, :semantic_atoms, []) |> List.wrap()
     gloss = Safe.get(cell, :definition) || ""
     if is_binary(id) and String.starts_with?(id, word <> "|verb|") and
-         "tag:form-of" in tags and is_binary(gloss) do
+         is_binary(gloss) and
+         ("tag:form-of" in tags or Regex.match?(~r/\A\(form-of(?:,|\))/i, gloss)) do
       case Regex.run(~r/\b(?:simple past(?: and past participle)?|third-person singular simple present indicative) of (\p{L}+)\s*[.]?\s*$/iu, gloss) do
         [_, root] -> [%{root: String.downcase(root), id: id}]
         _ -> []

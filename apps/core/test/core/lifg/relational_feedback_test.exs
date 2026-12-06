@@ -170,6 +170,45 @@ defmodule Core.LIFG.RelationalFeedbackTest do
     assert out.lifg_choices == si.lifg_choices
   end
 
+  test "replayed adjective–noun pair revises canonical and raw winners together" do
+    a = "grassy|adjective|1"
+    terrain = "field|noun|1"
+    study = "field|noun|2"
+    det = "the|determiner|1"
+    cells = [
+      %{id: det, norm: "the", pos: "determiner"},
+      %{id: a, norm: "grassy", pos: "adjective", definition: "Covered with grass."},
+      %{id: terrain, norm: "field", pos: "noun", definition: "An area of land covered with grass."},
+      %{id: study, norm: "field", pos: "noun", definition: "(figuratively) A domain of study."}]
+    choices = [%{token_index: 0, id: det, lemma: "the", pos: "determiner", score: 1.0},
+      %{token_index: 1, id: a, lemma: "grassy", pos: "adjective", score: 1.0,
+        candidate_probs: %{a => 1.0}},
+      %{token_index: 2, id: study, lemma: "field", pos: "noun", score: 0.51,
+        candidate_probs: %{terrain => 0.49, study => 0.51}}]
+    si = %SemanticInput{sentence: "the grassy field", source: :test,
+      tokens: Enum.with_index(~w(the grassy field), fn word, index ->
+        %{index: index, phrase: word, n: 1} end),
+      active_cells: cells, lifg_choices: choices, semantic_choices: choices,
+      sense_candidates: %{1 => [Enum.at(cells, 1)], 2 => Enum.drop(cells, 2)}}
+      |> Core.Syntax.Signatures.attach()
+      |> Core.Brain.ATL.ingest([])
+
+    observed = RelationalFeedback.attach(si, apply?: false)
+    assert observed.lifg_feedback.conceptual_competition.decisions != []
+    assert observed.lifg_choices == choices
+    out = RelationalFeedback.attach(si)
+    assert out.lifg_feedback.applied?
+    assert %{id: ^terrain, candidate_probs: priors, conceptual_revision: revision} =
+      Enum.find(out.lifg_choices, &(&1.token_index == 2))
+    assert priors == %{terrain => 0.49, study => 0.51}
+    refute revision.exact_sense_verified?
+    assert Enum.any?(out.semantic_choices, &(&1.id == terrain))
+    assert Enum.any?(out.atl_slate.winners, &(&1.id == terrain))
+    assert RelationalFeedback.attach(si, conceptual?: false).lifg_feedback.conceptual_competition.status == :disabled
+    forged = %{si | active_cells: []}
+    assert RelationalFeedback.attach(forged, apply?: false).lifg_feedback.conceptual_competition.decisions == []
+  end
+
   test "refuses to change an MWE-owned canonical role" do
     si = input()
 
