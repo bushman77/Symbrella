@@ -134,6 +134,134 @@ defmodule Core.Semantic.ContextualLocation do
 
   def recall(_), do: nil
 
+  @doc "Build evidence for a polar question before canonical WM admission."
+  def compare_context(si, context, opts) do
+    with true <- enabled?(opts),
+         %{experience_origin: :user_turn, source: source, session_id: session} <- si,
+         true <- source in [:prod, :user] and valid_session?(session),
+         %{} = question <- verified_polar_question(si),
+         {:ok, noun, binding} <- bind_question_subject(question, si, session),
+         %{} = comparison <- compare_reports(question, noun, binding, session) do
+      context
+      |> Map.put(:location_comparison, comparison)
+      |> Map.put(:topic, noun)
+      |> Map.put(:topic_source, :episodic_relation_comparison)
+      |> Map.put(:requested_relation, :location)
+      |> Map.put(:interpretation_status, :provisional)
+      |> Map.put(:provisional_interpretation, %{
+        status: :provisional, operation: :compare_location, speech_act: :question,
+        target: %{lemma: noun, surface: "the " <> noun},
+        requested_relation: :location, referent_status: :contextual_candidate,
+        antecedent_candidates: ["the " <> noun],
+        evidence: [:copular_question, :owner_scoped_episodic_reports],
+        missing: [:independent_verification], factual_authority?: false,
+        verification: :conversation_context_only
+      })
+    else
+      _ -> context
+    end
+  end
+
+  @doc "Recheck the admitted current-turn comparison against the durable source."
+  def verified_comparison(%{experience_origin: :user_turn, source: source, session_id: session,
+         sentence: sentence, wm_context: %{turn_sha256: digest,
+           location_comparison: comparison} = context} = si)
+      when source in [:prod, :user] and is_binary(sentence) do
+    with true <- enabled?([]) and valid_session?(session),
+         true <- digest == (:crypto.hash(:sha256, sentence) |> Base.encode16(case: :lower)),
+         ^context <- Core.Brain.WM.Comprehension.admitted_context(session),
+         %{} = question <- verified_polar_question(si),
+         %{subject: noun, binding: binding} <- comparison,
+         true <- valid_comparison_binding?(question, noun, binding),
+         ^comparison <- compare_reports(question, noun, binding, session) do
+      {:ok, comparison}
+    else
+      _ -> :not_applicable
+    end
+  end
+
+  def verified_comparison(_), do: :not_applicable
+
+  defp verified_polar_question(si) do
+    case Core.Syntax.Signatures.polar_location_question(si) do
+      %{} = signature ->
+        if signature in List.wrap(Map.get(si, :sentence_signatures)), do: signature
+      _ -> nil
+    end
+  end
+
+  defp bind_question_subject(%{subject_surface: "the " <> noun}, _si, _session) do
+    if Regex.match?(@word, noun), do: {:ok, noun, :explicit_subject}, else: :error
+  end
+
+  defp bind_question_subject(%{subject_surface: "it"}, si, session) do
+    # Only the immediately preceding admitted same-session frame may bind it.
+    # Raw caller-supplied context and generic topic strings are insufficient.
+    with %{reported_location: %{subject: noun, relation: :in,
+             source: :speaker_report, factual_authority?: false}} = previous <-
+           Map.get(si, :wm_context),
+         ^previous <- Core.Brain.WM.Comprehension.admitted_context(session),
+         true <- is_binary(noun) and Regex.match?(@word, noun) do
+      {:ok, noun, :admitted_location_focus}
+    else
+      _ -> :error
+    end
+  end
+
+  defp valid_comparison_binding?(%{subject_surface: "it"}, noun, :admitted_location_focus),
+    do: is_binary(noun) and Regex.match?(@word, noun)
+  defp valid_comparison_binding?(%{subject_surface: surface}, noun, :explicit_subject),
+    do: is_binary(noun) and surface == "the " <> noun
+  defp valid_comparison_binding?(_, _, _), do: false
+
+  defp compare_reports(question, noun, binding, session) do
+    with owner when is_binary(owner) <- memory_owner(),
+         true <- Runtime.pid_alive?(Brain.Hippocampus),
+         [latest | history] <- Brain.Hippocampus.user_observation_history(owner, noun, 8),
+         %{} = current <- validated_report(latest, noun, session) do
+      # Distinguish exact container names; never infer that a different
+      # named container is a physically exclusive location.
+      older = history
+        |> Enum.map(&validated_report(&1, noun, session))
+        |> Enum.reject(&is_nil/1)
+
+      requested = question.container
+      matching_prior = Enum.find(older, &(&1.container == requested))
+      previous = Enum.find(older, &(&1.container != current.container))
+
+      %{
+        subject: noun, binding: binding, relation: :in,
+        requested_container: requested, temporal_scope: question.temporal_scope,
+        status: if(current.container == requested, do: :matches_latest_report,
+          else: :different_from_latest_report),
+        prior_requested_report: matching_prior,
+        previous_distinct_report: previous, latest_report: current,
+        history_limit: 8, factual_authority?: false
+      }
+    else
+      _ -> nil
+    end
+  rescue
+    _ -> nil
+  catch
+    :exit, _ -> nil
+  end
+
+  defp validated_report(%{report_schema: :bounded_containment_v1, object: noun,
+        position: "in", location: container, provenance: :user_reported,
+        session_id: prior, episode_id: id, original_sentence: sentence,
+        source_turn_sha256: digest, subject_surface: surface}, noun, session) do
+    if valid_session?(prior) and is_integer(id) and id > 0 and
+         source_matches?(sentence, noun, surface, container, digest) do
+      %{subject: noun, subject_surface: surface, container: container,
+        relation: :in, source: :speaker_report, source_episode_id: id,
+        source_turn_sha256: digest, recollection_scope: if(prior == session,
+          do: :same_session, else: :cross_session), factual_authority?: false}
+    end
+  end
+
+  defp validated_report(_, _, _), do: nil
+
   # Revalidate the SQL-backed original sentence, not the assistant's earlier
   # response or arbitrary stored metadata. Full-sentence boundary rejects
   # questions, negation, quotation, hypotheticals and mixed turns.

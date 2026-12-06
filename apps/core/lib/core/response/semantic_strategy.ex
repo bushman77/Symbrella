@@ -32,7 +32,8 @@ defmodule Core.Response.SemanticStrategy do
   def select(%{sentence: sentence, source: source} = si)
       when is_binary(sentence) and byte_size(sentence) <= 2048 and
              source in [:user, :prod, :test] do
-    reported_location_strategy(si) ||
+    location_comparison_strategy(si) ||
+      reported_location_strategy(si) ||
       definition_strategy(si, sentence) ||
       sentence_meaning_strategy(si) ||
       social_strategy(si) ||
@@ -60,6 +61,30 @@ defmodule Core.Response.SemanticStrategy do
     if Map.get(si, :sentence) == text and select(si) == plan do
       result =
         case realizer do
+          :location_comparison ->
+            comparison = plan.comparison
+            current = comparison.latest_report
+            prior = comparison.prior_requested_report || comparison.previous_distinct_report
+            latest = "#{current.subject_surface} is in #{current.container}"
+
+            reply =
+              case {comparison.status, comparison.temporal_scope, prior} do
+                {:matches_latest_report, _, _} ->
+                  "According to your latest report, #{latest}."
+
+                {:different_from_latest_report, :continuation, %{container: container}} ->
+                  "You previously said #{current.subject_surface} was in #{container}. " <>
+                    "Your latest report says #{latest}."
+
+                _ ->
+                  "Your latest report says #{latest}, not #{comparison.requested_container}."
+              end
+
+            {:ok, reply, %{status: :symbolic_realized, provenance: :speaker_report,
+              source_episode_id: current.source_episode_id,
+              location_comparison: comparison, factual_claims?: false,
+              semantic_verified?: false, llm_called?: false}}
+
           :reported_location ->
             report = plan.report
             remembered? = Map.get(report, :memory_source) == :owner_scoped_hippocampal_report
@@ -108,6 +133,15 @@ defmodule Core.Response.SemanticStrategy do
   end
 
   def realize(_, _, _, _, _), do: :not_applicable
+
+  defp location_comparison_strategy(si) do
+    case Core.Semantic.ContextualLocation.verified_comparison(si) do
+      {:ok, comparison} ->
+        plan(:compare_location, :direct_relation, :eligible, :location_comparison,
+          :speaker_report, %{comparison: comparison, factual_authority?: false})
+      _ -> nil
+    end
+  end
 
   defp reported_location_strategy(%{experience_origin: :user_turn, session_id: session,
          wm_context: %{turn_sha256: digest, reported_location: %{subject: noun,

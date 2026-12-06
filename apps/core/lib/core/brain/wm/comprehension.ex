@@ -78,6 +78,7 @@ defmodule Core.Brain.WM.Comprehension do
       context =
         si
         |> ContextualLocation.enrich_context(context_from(si, comprehension), opts)
+        |> then(&ContextualLocation.compare_context(si, &1, opts))
         |> Map.put(:turn_sha256, turn_sha256)
 
       id = frame_id(session)

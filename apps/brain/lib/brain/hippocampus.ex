@@ -172,6 +172,14 @@ defmodule Brain.Hippocampus do
 
   def user_observation(_, _), do: nil
 
+  @doc "Retrieve bounded, newest-first spatial reports for one trusted owner."
+  def user_observation_history(owner, key, limit)
+      when is_binary(owner) and is_binary(key) and is_integer(limit) and limit > 0 do
+    GenServer.call(__MODULE__, {:user_observation_history, owner, key, min(limit, 30)})
+  end
+
+  def user_observation_history(_, _, _), do: []
+
   @doc """
   Write an explicitly self-tagged autobiographical episode.
 
@@ -447,6 +455,20 @@ defmodule Brain.Hippocampus do
       end
 
     {:reply, observation, state}
+  end
+
+  @impl true
+  def handle_call({:user_observation_history, owner, key, limit}, _from, state) do
+    result =
+      try do
+        Db.Episode.user_spatial_history(owner, key, limit)
+      rescue
+        _ -> []
+      catch
+        :exit, _ -> []
+      end
+
+    {:reply, result, state}
   end
 
   @impl true

@@ -86,6 +86,8 @@ defmodule Core.Syntax.Signatures do
     noun_phrases = noun_phrase_constructions(nodes)
     possessive_phrases = possessive_noun_phrase_constructions(nodes, noun_phrases)
 
+    polar_location = polar_location_questions(si, nodes)
+
     existing =
       (definition_imperatives(si, nodes) ++
        definition_request_structures(si, nodes) ++
@@ -108,7 +110,13 @@ defmodule Core.Syntax.Signatures do
        perfect_predicates(nodes) ++
        nominalized_adjective_subject_candidates(nodes) ++
        have_verb_infinitives(nodes) ++
-       verb_particle_constructions(nodes) ++
+       polar_location ++
+        Enum.reject(verb_particle_constructions(nodes), fn candidate ->
+          Enum.any?(polar_location, fn polar ->
+            candidate.roles.verb == polar.roles.auxiliary and
+              candidate.roles.particle == polar.roles.relation
+          end)
+        end) ++
        noun_phrases ++
        possessive_phrases ++
        prepositional_phrase_constructions(nodes, noun_phrases ++ possessive_phrases))
@@ -1752,6 +1760,85 @@ defmodule Core.Syntax.Signatures do
   # or discontinuous ("turn the lights off"). This is not a lexical decision:
   # the same surface may also be an ordinary verb + preposition construction.
   # POS alternatives are preserved and no sense ID is assigned here.
+  @doc "A bounded polar containment question, with exact word-level POS witnesses."
+  def polar_location_question(si) when is_map(si) do
+    case polar_location_questions(si, chart_nodes(si)) do
+      [candidate] -> candidate
+      _ -> nil
+    end
+  end
+
+  def polar_location_question(_), do: nil
+
+  defp polar_location_questions(si, nodes) do
+    sentence = Map.get(si, :sentence)
+
+    with true <- is_binary(sentence) and byte_size(sentence) <= 180,
+         true <- String.valid?(sentence),
+         true <- Regex.match?(~r/\A\s*is\s+(?:it|the\s+[\p{L}'-]+)\s+in\s+the\s+[\p{L}'-]+(?:\s+[\p{L}'-]+)?(?:\s+anymore)?\s*\??\s*\z/iu, sentence),
+         [%{word: "is"} = be | tail] <- nodes,
+         true <- pos?(be, "auxiliary") or pos?(be, "verb"),
+         {:ok, subject, subject_nodes, rest} <- polar_location_subject(tail),
+         [%{word: "in"} = relation, %{word: "the"} = det | container_tail] <- rest,
+         true <- pos?(relation, "preposition") and pos?(det, "determiner"),
+         {container_nodes, temporal} <- split_polar_temporal(container_tail),
+         true <- length(container_nodes) in 1..2,
+         head <- List.last(container_nodes),
+         true <- pos?(head, "noun"),
+         true <- length(container_nodes) == 1 or pos?(hd(container_nodes), "adjective"),
+         true <- is_nil(temporal) or pos?(temporal, "adverb"),
+         true <- be.index == 0 and consecutive?(nodes) and valid_surface?(nodes),
+         words <- sentence |> String.trim() |> String.trim_trailing("?") |> String.trim()
+           |> String.downcase() |> String.split(~r/\s+/u, trim: true),
+         true <- Enum.map(nodes, & &1.word) == words do
+      roles = %{auxiliary: be.index, subject: subject.index, relation: relation.index,
+        location_determiner: det.index, location_head: head.index}
+      roles = if length(container_nodes) == 2,
+        do: Map.put(roles, :location_modifier, hd(container_nodes).index), else: roles
+      roles = if temporal, do: Map.put(roles, :temporal, temporal.index), else: roles
+      roles = if length(subject_nodes) == 2,
+        do: Map.put(roles, :subject_determiner, hd(subject_nodes).index), else: roles
+
+      features = %{auxiliary: if(pos?(be, "auxiliary"), do: [:pos_auxiliary], else: [:pos_verb]),
+        subject: if(subject.word == "it", do: [:pos_pronoun], else: [:pos_noun]),
+        relation: [:pos_preposition], location_determiner: [:pos_determiner],
+        location_head: [:pos_noun]}
+      features = if length(container_nodes) == 2,
+        do: Map.put(features, :location_modifier, [:pos_adjective]), else: features
+      features = if temporal, do: Map.put(features, :temporal, [:pos_adverb]), else: features
+      features = if length(subject_nodes) == 2,
+        do: Map.put(features, :subject_determiner, [:pos_determiner]), else: features
+
+      candidate = signature(:polar_containment_question, {0, List.last(nodes).index},
+        roles, features, [:inverted_copula, :attested_subject, :prepositional_complement,
+          :contiguous_surface] ++ if(temporal, do: [:temporal_continuation], else: []))
+
+      [Map.merge(candidate, %{subject_surface: Enum.map_join(subject_nodes, " ", & &1.word),
+        container: Enum.map_join([det | container_nodes], " ", & &1.word),
+        temporal_scope: if(temporal, do: :continuation, else: :latest_report)})]
+    else
+      _ -> []
+    end
+  end
+
+  defp polar_location_subject([%{word: "it"} = subject | rest]) do
+    if pos?(subject, "pronoun"), do: {:ok, subject, [subject], rest}, else: :error
+  end
+
+  defp polar_location_subject([%{word: "the"} = det, subject | rest]) do
+    if pos?(det, "determiner") and pos?(subject, "noun"),
+      do: {:ok, subject, [det, subject], rest}, else: :error
+  end
+
+  defp polar_location_subject(_), do: :error
+
+  defp split_polar_temporal(nodes) do
+    case List.last(nodes) do
+      %{word: "anymore"} = temporal -> {Enum.drop(nodes, -1), temporal}
+      _ -> {nodes, nil}
+    end
+  end
+
   defp verb_particle_constructions(nodes) do
     adjacent =
       nodes

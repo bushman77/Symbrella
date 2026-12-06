@@ -135,6 +135,43 @@ defmodule Core.Response.ReportedLocationPipelineTest do
       SemanticStrategy.select(%{denied | wm_context: result.wm_context}))
   end
 
+  test "polar containment questions compare ordered reports and bind admitted focus", %{session: sid} do
+    for {word, pos} <- [{"coin", "noun"}, {"box", "noun"}, {"drawer", "noun"},
+      {"blue", "adjective"}, {"red", "adjective"}, {"is", "auxiliary"},
+      {"it", "pronoun"}, {"in", "preposition"}, {"the", "determiner"},
+      {"anymore", "adverb"}], do: seed(word, pos)
+
+    turn("The coin is in the blue box.", sid, true)
+    turn("The coin is in the red drawer.", sid, true)
+    turn("Where is the coin?", sid)
+
+    result = turn("is it in the blue drawer anymore", sid)
+    assert Enum.any?(result.sentence_signatures, &(&1.id == :polar_containment_question))
+    refute Enum.any?(result.sentence_signatures, &(&1.id == :verb_particle_construction))
+    refute Enum.any?(result.semantic_choices, &(Map.get(&1, :lemma) == "is it"))
+
+    comparison = result.wm_context.location_comparison
+    assert comparison.binding == :admitted_location_focus
+    assert comparison.temporal_scope == :continuation
+    assert comparison.status == :different_from_latest_report
+    assert comparison.requested_container == "the blue drawer"
+    assert comparison.latest_report.container == "the red drawer"
+    assert comparison.previous_distinct_report.container == "the blue box"
+    assert comparison.prior_requested_report == nil
+    assert comparison.factual_authority? == false
+
+    current = turn("Is the coin in the red drawer?", sid)
+    assert current.wm_context.location_comparison.status == :matches_latest_report
+    historical = turn("Is the coin in the blue box anymore?", sid)
+    assert historical.wm_context.location_comparison.prior_requested_report.container == "the blue box"
+    assert historical.wm_context.location_comparison.status == :different_from_latest_report
+
+    fresh = sid <> "-no-focus"
+    on_exit(fn -> Brain.defocus(Comprehension.frame_id(fresh)) end)
+    unresolved = turn("is it in the red drawer anymore", fresh)
+    refute Map.has_key?(unresolved.wm_context, :location_comparison)
+  end
+
   test "only a whole affirmative statement with supported roles can introduce a report" do
     cells = for word <- ["coin", "jar"], do: %{norm: word, pos: "noun", id: "#{word}|noun|1"}
     input = fn text ->
