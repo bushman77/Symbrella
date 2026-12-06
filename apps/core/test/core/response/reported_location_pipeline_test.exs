@@ -223,6 +223,60 @@ defmodule Core.Response.ReportedLocationPipelineTest do
     refute Map.has_key?(unresolved.wm_context, :location_comparison)
   end
 
+  test "browser memory continuity admits subject with episodes disabled and binds subsequent pronouns",
+      %{session: sid, owner: owner} do
+    for {word, pos} <- [{"coin", "noun"}, {"box", "noun"}, {"drawer", "noun"},
+      {"blue", "adjective"}, {"red", "adjective"}, {"is", "verb"},
+      {"it", "pronoun"}, {"in", "preposition"}, {"the", "determiner"},
+      {"anymore", "adverb"}], do: seed(word, pos)
+
+    turn("The coin is in the blue box.", sid, true)
+    turn("The coin is in the red drawer.", sid, true)
+    history = Brain.Hippocampus.user_observation_history(owner, "coin", 8)
+    assert [latest, earlier] = history
+    assert latest.location == "the red drawer"
+    assert earlier.location == "the blue box"
+
+    browser = sid <> "-fast-path"
+    on_exit(fn -> Brain.defocus(Comprehension.frame_id(browser)) end)
+    Brain.defocus(Comprehension.frame_id(sid))
+
+    # Invoke the actual comprehension-only entry point used by HomeLive
+    # after a legacy hippocampal memory reply, rather than a normal turn.
+    opts = Core.Brain.MemoryFastPathContinuity.options(browser)
+    assert opts[:episodes] == false
+    assert opts[:persist_episodes] == false
+    assert opts[:hippocampus_encode?] == false
+    assert opts[:response] == :off
+
+    assert {:ok, si} =
+      Core.Brain.MemoryFastPathContinuity.run("Where is the coin?", browser)
+    assert si.wm_context.reported_location == nil
+    assert %{subject: "coin", basis: :explicit_location_question,
+             scope: :same_session, factual_authority?: false} = focus =
+      si.wm_context.referential_focus
+    refute Map.has_key?(focus, :source_episode_id)
+    assert %{referential_focus: ^focus} = Comprehension.admitted_context(browser)
+    assert Brain.Hippocampus.user_observation_history(owner, "coin", 8) == history
+
+    followup = turn("is it in the blue drawer anymore", browser)
+    assert %{subject: "coin", binding: :admitted_location_focus,
+             status: :different_from_latest_report,
+             requested_container: "the blue drawer",
+             prior_requested_report: nil, latest_report: latest_report,
+             previous_distinct_report: earlier_report, factual_authority?: false} =
+      followup.wm_context.location_comparison
+    assert latest_report.source_episode_id == latest.episode_id
+    assert earlier_report.source_episode_id == earlier.episode_id
+
+    current = turn("Is it in the red drawer?", browser)
+    assert current.wm_context.location_comparison.status == :matches_latest_report
+    historical = turn("Is it in the blue box anymore?", browser)
+    assert historical.wm_context.location_comparison.prior_requested_report.source_episode_id ==
+      earlier.episode_id
+    assert Brain.Hippocampus.user_observation_history(owner, "coin", 8) == history
+  end
+
   test "only a whole affirmative statement with supported roles can introduce a report" do
     cells = for word <- ["coin", "jar"], do: %{norm: word, pos: "noun", id: "#{word}|noun|1"}
     input = fn text ->

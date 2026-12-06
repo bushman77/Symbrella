@@ -139,9 +139,11 @@ defmodule Core.Semantic.ContextualLocation do
   Explicit location questions may establish a referent even without a retrieved
   location. Only the existing admitted comprehension frame may carry it onward.
   """
-  def attach_referential_focus(si, context, opts) do
-    with true <- enabled?(opts),
-         %{experience_origin: :user_turn, source: source, session_id: session,
+  def attach_referential_focus(si, context, _opts) do
+    # Referent continuity belongs to comprehension, not episodic retrieval.
+    # MemoryFastPathContinuity deliberately disables episodes and response
+    # generation while still admitting current-turn comprehension to WM.
+    with %{experience_origin: :user_turn, source: source, session_id: session,
            sentence: sentence} <- si,
          true <- source in [:prod, :user] and valid_session?(session),
          owner when is_binary(owner) <- memory_owner(),
