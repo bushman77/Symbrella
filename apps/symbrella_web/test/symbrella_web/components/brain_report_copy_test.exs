@@ -17,7 +17,7 @@ defmodule SymbrellaWeb.BrainReportCopyTest do
     def region_snapshot(:hippocampus) do
       # Match Brain.Introspect.region_state/1, used by BrainRuntime.
       %{ok?: true, status: %{region: :hippocampus, state: %{last_relevance_shadow: %{
-        mode: :shadow_only, status: :compared, live_influence: :not_applied,
+        mode: :live_relevance_first, status: :compared, live_influence: :applied_to_memory_ranking,
         candidates: [%{legacy_score: 0.01, proposed_score: 0.8}]
       }}}}
     end
@@ -252,9 +252,9 @@ defmodule SymbrellaWeb.BrainReportCopyTest do
   test "native hippocampus report includes the captured ranking comparison" do
     report = SymbrellaWeb.BrainReport.generate(:hippocampus, runtime: TestRuntime)
 
-    assert [_, section] = String.split(report, "===== Hippocampal relevance ranking shadow =====\n", parts: 2)
+    assert [_, section] = String.split(report, "===== Hippocampal relevance ranking (active vs legacy) =====\n", parts: 2)
     comparison = section |> String.split("\n\n=====", parts: 2) |> hd()
-    assert comparison =~ "live_influence: :not_applied"
+    assert comparison =~ "live_influence: :applied_to_memory_ranking"
     assert comparison =~ "legacy_score: 0.01"
     assert comparison =~ "proposed_score: 0.8"
   end

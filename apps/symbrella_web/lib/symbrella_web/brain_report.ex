@@ -49,7 +49,7 @@ defmodule SymbrellaWeb.BrainReport do
       {"Working memory", wm_snapshot},
       {"Conversational attention", conversational_attention(wm_snapshot)},
       {"Selected region snapshot", region_snapshot},
-      {"Hippocampal relevance ranking shadow", relevance_shadow(region, region_snapshot)},
+      {"Hippocampal relevance ranking (active vs legacy)", relevance_shadow(region, region_snapshot)},
       {"Selected region process status", runtime.region_status(region)},
       {"All region process statuses", runtime.all_region_status()},
       {"Read-only Colony cognition (not neuron activation)", SocialCognition.latest(blackboard)},

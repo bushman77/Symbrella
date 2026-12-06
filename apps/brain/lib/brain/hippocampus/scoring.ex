@@ -18,7 +18,7 @@ defmodule Brain.Hippocampus.Scoring do
   def relevance_weight(_), do: 0.85
 
   @doc """
-  Experimental relevance-first score; recency modulates, never replaces, relevance.
+  Relevance-first score; recency modulates, never replaces, relevance.
   Weight 0 reproduces legacy decay; weight 1 ignores recency.
   """
   @spec relevance_first_score(number(), number(), number()) :: float()

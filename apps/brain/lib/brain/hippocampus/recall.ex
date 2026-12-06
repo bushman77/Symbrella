@@ -1,6 +1,6 @@
 defmodule Brain.Hippocampus.Recall do
   @moduledoc """
-  Recall pipeline: resolve `ignore_head`, scope filter, Jaccard×recency scoring,
+  Recall pipeline: resolve `ignore_head`, scope filter, relevance-first scoring,
   duplicate expansion, and top-k selection.
 
   Implementation notes:
@@ -20,13 +20,15 @@ defmodule Brain.Hippocampus.Recall do
   @spec run([String.t()] | map(), [{non_neg_integer(), episode()}], keyword()) ::
           {[scored()], map(), map()}
   def run(cues, window, opts) when (is_list(cues) or is_map(cues)) and is_list(window) do
-    # Use the same clock family as `encode/2` (monotonic).
+    # Window timestamps and persisted episode timestamps are Unix milliseconds.
     now = System.system_time(:millisecond)
     limit = Keyword.get(opts, :limit, 3)
     half_life = Keyword.get(opts, :half_life_ms, 300_000)
     min_jacc = Keyword.get(opts, :min_jaccard, 0.0)
     scope_opt = Keyword.get(opts, :scope, nil)
     ignore_opt = Keyword.get(opts, :ignore_head, :auto)
+    weight = Scoring.relevance_weight(Keyword.get(opts, :relevance_weight,
+      Keyword.get(opts, :relevance_shadow_weight, 0.85)))
 
     cues_set = cues_to_set(cues)
 
@@ -47,7 +49,7 @@ defmodule Brain.Hippocampus.Recall do
             jacc >= min_jacc,
             age = max(now - at, 0),
             rec = Scoring.recency_factor(age, half_life),
-            score = jacc * rec,
+            score = Scoring.relevance_first_score(jacc, rec, weight),
             score > 0.0 do
           %{score: score, at: at, episode: ep}
         end
@@ -76,16 +78,19 @@ defmodule Brain.Hippocampus.Recall do
       half_life_ms: half_life,
       min_jaccard: min_jacc,
       ignore_head: ignore_opt,
-      scoped?: scope_opt != nil
+      scoped?: scope_opt != nil,
+      live_algorithm: :relevance_first,
+      relevance_weight: weight,
+      recency_weight: 1.0 - weight
     }
 
-    # Observe the same eligible in-memory pool under both scores, additionally
-    # restricting diagnostics to the current conversation. Never change results.
+    # Compare the legacy and active scores for the current conversation.
+    # Disabling comparison does not disable the live scoring algorithm.
     meta_map =
       if Keyword.get(opts, :relevance_shadow, false) do
         receipt =
           relevance_shadow(scan_window, cues_set, now, half_life, min_jacc,
-            scope_opt, limit, opts)
+            scope_opt, limit, opts, weight, scored)
 
         Map.put(meta_map, :relevance_shadow, receipt)
       else
@@ -97,18 +102,19 @@ defmodule Brain.Hippocampus.Recall do
 
   # The observer deliberately compares unique window entries before duplicate
   # expansion. Only numeric/opaque diagnostic fields leave this function.
-  defp relevance_shadow(window, cues, now, half_life, min_jacc, scope, limit, opts) do
+  defp relevance_shadow(window, cues, now, half_life, min_jacc, scope, limit, opts, weight, scored) do
     session = Keyword.get(opts, :relevance_shadow_session)
-    weight = Scoring.relevance_weight(Keyword.get(opts, :relevance_shadow_weight, 0.85))
     display_limit = min(limit, 10)
 
     base = %{
-      version: 1,
-      mode: :shadow_only,
-      live_influence: :not_applied,
+      version: 2,
+      mode: :live_relevance_first,
+      live_influence: :applied_to_memory_ranking,
+      live_algorithm: :relevance_first,
+      live_returned_count: length(scored),
       comparison_scope: :same_session,
       candidate_source: :active_memory_window,
-      age_basis: :window_timestamp,
+      age_basis: :window_timestamp_restored_from_db_on_boot,
       rank_basis: :unique_entries_before_duplicate_expansion,
       captured_at_ms: now,
       half_life_ms: half_life,
@@ -137,7 +143,12 @@ defmodule Brain.Hippocampus.Recall do
               if relevance > 0.0 and relevance >= min_jacc do
                 age = max(now - at, 0)
                 decay = Scoring.recency_factor(age, half_life)
+                live_index = Enum.find_index(scored, fn result ->
+                  result.at == at and result.episode == ep
+                end)
+
                 [%{
+                  live_returned_rank: if(is_nil(live_index), do: nil, else: live_index + 1),
                   window_index: index,
                   episode_id: diagnostic_episode_id(ep.meta),
                   at_ms: at,
@@ -145,7 +156,8 @@ defmodule Brain.Hippocampus.Recall do
                   relevance: relevance,
                   recency_factor: decay,
                   legacy_score: relevance * decay,
-                  proposed_score: Scoring.relevance_first_score(relevance, decay, weight)
+                  proposed_score: Scoring.relevance_first_score(relevance, decay, weight),
+                  active_score: Scoring.relevance_first_score(relevance, decay, weight)
                 }]
               else
                 []
@@ -188,12 +200,14 @@ defmodule Brain.Hippocampus.Recall do
           legacy_top: legacy_top,
           proposed_top: proposed_top,
           top_changed?: legacy_top != proposed_top,
+          active_top: proposed_top,
           candidates: rows
         })
     end
   rescue
     # A diagnostic calculation must never cause live recall to fail.
-    _ -> %{version: 1, mode: :shadow_only, live_influence: :not_applied, status: :failed}
+    _ -> %{version: 2, mode: :live_relevance_first,
+      live_influence: :applied_to_memory_ranking, status: :failed}
   end
 
   defp diagnostic_episode_id(meta) do

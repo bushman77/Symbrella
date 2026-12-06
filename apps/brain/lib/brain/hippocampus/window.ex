@@ -28,6 +28,34 @@ defmodule Brain.Hippocampus.Window do
     end
   end
 
+  @doc """
+  Rehydrate already persisted episodes using their original UTC insertion times.
+  Distinct database rows remain distinct, even if they have identical cues.
+  Invalid or missing timestamps are skipped rather than presented as recent.
+  """
+  @spec restore_persisted([episode()], pos_integer()) :: [{non_neg_integer(), episode()}]
+  def restore_persisted(episodes, keep) when is_list(episodes) and is_integer(keep) and keep > 0 do
+    episodes
+    |> Enum.flat_map(fn
+      %{meta: %{inserted_at: inserted_at}} = episode ->
+        case persisted_timestamp(inserted_at) do
+          at when is_integer(at) and at >= 0 -> [{at, episode}]
+          _ -> []
+        end
+
+      _ ->
+        []
+    end)
+    |> Enum.sort_by(fn {at, _} -> at end, :desc)
+    |> trim(keep)
+  end
+
+  defp persisted_timestamp(%NaiveDateTime{} = at),
+    do: at |> DateTime.from_naive!("Etc/UTC") |> DateTime.to_unix(:millisecond)
+
+  defp persisted_timestamp(%DateTime{} = at), do: DateTime.to_unix(at, :millisecond)
+  defp persisted_timestamp(_), do: nil
+
   defp dedup_same_episode?(ep1, ep2) do
     MapSet.equal?(Map.get(ep1, :norms, MapSet.new()), Map.get(ep2, :norms, MapSet.new())) and
       dedup_scope_key(Map.get(ep1, :meta, %{})) == dedup_scope_key(Map.get(ep2, :meta, %{})) and
