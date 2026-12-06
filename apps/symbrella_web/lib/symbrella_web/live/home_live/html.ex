@@ -162,16 +162,12 @@ defmodule SymbrellaWeb.ChatLive.HTML do
     <Layouts.app flash={@flash} current_scope={@current_scope}>
       <div
         id="chat-root"
-        class={[
-          "relative h-[100svh] min-h-[100svh] bg-[var(--color-bg)] text-[var(--color-text)]",
-          @camera_preview? && "[--camera-offset:28svh] md:[--camera-offset:0px]"
-        ]}
+        class="bg-[var(--color-bg)] text-[var(--color-text)]"
       >
-        <!-- FIXED HEADER -->
+        <!-- HEADER -->
         <header
           id="chat-header"
-          phx-hook="HeaderSizer"
-          class="fixed top-0 left-0 right-0 z-20 border-b border-slate-800/60 bg-[var(--color-bg)]/90 backdrop-blur"
+          class="border-b border-slate-800/60 bg-[var(--color-bg)]/90 backdrop-blur"
         >
           <div class="mx-auto max-w-4xl w-full px-4 py-3 flex items-center justify-between">
             <h1 class="text-base sm:text-lg font-semibold">Symbrella · Chat</h1>
@@ -179,30 +175,27 @@ defmodule SymbrellaWeb.ChatLive.HTML do
           </div>
         </header>
 
+        <div id="chat-workspace" class={if(@camera_preview?, do: "with-camera", else: "")}>
         <aside
           :if={@camera_preview?}
           id="chat-camera-preview"
           phx-hook="CameraPreview"
           phx-update="ignore"
-          class="absolute left-0 right-0 flex h-[28svh] flex-col border-b border-slate-800/60 bg-[var(--color-panel)] p-3 md:right-auto md:h-auto md:w-[40%] md:border-b-0 md:border-r"
-          style="top: var(--hdr,56px); bottom: var(--ftr,72px);"
+          class="bg-[var(--color-panel)] p-3"
         >
           <h2 class="mb-2 text-sm font-semibold">Camera</h2>
-          <div class="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden rounded-xl bg-black">
-            <img id="chat-camera-image" alt="Live camera feed" class="hidden h-full w-full object-contain" />
+          <div id="chat-camera-viewport" class="rounded-xl bg-black">
+            <img id="chat-camera-image" alt="Live camera feed" class="hidden" />
             <p id="chat-camera-status" class="absolute px-3 text-center text-sm text-white/75">Waiting for camera…</p>
           </div>
         </aside>
 
+        <div id="chat-conversation">
         <!-- MESSAGES -->
         <section
           id="messages"
           phx-hook="ScrollOnEvent"
-          class={[
-            "absolute left-0 right-0 overflow-y-auto scroll-smooth",
-            @camera_preview? && "md:left-[40%]"
-          ]}
-          style="top: calc(var(--hdr,56px) + var(--camera-offset,0px)); bottom: var(--ftr,72px);"
+          class="scroll-smooth"
         >
           <div class="mx-auto max-w-4xl w-full px-3 sm:px-4 py-4">
             <div id="message-list" phx-update="stream" class="space-y-3">
@@ -226,11 +219,7 @@ defmodule SymbrellaWeb.ChatLive.HTML do
         <!-- COMPOSER -->
         <footer
           id="chat-composer"
-          phx-hook="FooterSizer"
-          class={[
-            "fixed bottom-0 left-0 right-0 z-30 border-t border-slate-800/60 bg-[var(--color-bg)]/95 backdrop-blur",
-            @camera_preview? && "md:left-[40%]"
-          ]}
+          class="border-t border-slate-800/60 bg-[var(--color-bg)]/95 backdrop-blur"
         >
           <div class="mx-auto max-w-4xl w-full px-3 sm:px-4 pt-2 pb-3">
             <form id="chat-form" phx-submit="send" class="flex items-end gap-2">
@@ -242,7 +231,7 @@ defmodule SymbrellaWeb.ChatLive.HTML do
                 phx-debounce="200"
                 rows="1"
                 placeholder="Type a message… (Enter to send, Shift+Enter for newline)"
-                class="flex-1 resize-none rounded-2xl border border-slate-800/60 bg-[var(--color-panel)] px-4 py-3 text-[15px] outline-none focus:ring-2 focus:ring-[var(--color-accent)]/40"
+                class="min-w-0 flex-1 resize-none rounded-2xl border border-slate-800/60 bg-[var(--color-panel)] px-4 py-3 text-[15px] outline-none focus:ring-2 focus:ring-[var(--color-accent)]/40"
                 disabled={@bot_typing}
                 aria-busy={@bot_typing}
                 autocomplete="off"
@@ -261,6 +250,8 @@ defmodule SymbrellaWeb.ChatLive.HTML do
             </form>
           </div>
         </footer>
+        </div>
+        </div>
 
         <!-- EXPLAIN MODAL (single full-width panel) -->
         <Modal.explain_modal open?={@explain_open?} payload={@explain_payload} />

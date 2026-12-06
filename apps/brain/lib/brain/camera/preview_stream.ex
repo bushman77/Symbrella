@@ -83,7 +83,7 @@ defmodule Brain.Camera.PreviewStream do
         {:error, :invalid_preview_header}
 
       {offset, 4} when offset <= 256 ->
-        <<header::binary-size(offset), "\r\n\r\n", body::binary>> = buffer
+        <<header::binary-size(^offset), "\r\n\r\n", body::binary>> = buffer
 
         with true <- String.starts_with?(header, @boundary),
              [_, digits] <- Regex.run(~r/(?:^|\r\n)Content-length: ([0-9]+)$/im, header),
@@ -91,7 +91,7 @@ defmodule Brain.Camera.PreviewStream do
           if byte_size(body) < size do
             {:ok, Enum.reverse(frames), :binary.copy(buffer)}
           else
-            <<jpeg::binary-size(size), rest::binary>> = body
+            <<jpeg::binary-size(^size), rest::binary>> = body
 
             if jpeg?(jpeg) do
               parse(rest, [:binary.copy(jpeg) | frames])

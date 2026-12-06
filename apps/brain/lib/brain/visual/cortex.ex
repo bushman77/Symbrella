@@ -139,6 +139,8 @@ defmodule Brain.Visual.Cortex do
     end
   end
 
+  def handle_info(_msg, state), do: {:noreply, state}
+
   # Match camera provenance before decoding. The private snapshot remains
   # immutable even if latest.jpg is replaced during external processing.
   defp sample_observation(sampler, observation, path) do
@@ -183,8 +185,6 @@ defmodule Brain.Visual.Cortex do
   defp normalize_sample({:ok, _}), do: {:error, :invalid_sample_size}
   defp normalize_sample({:error, reason}), do: {:error, reason}
   defp normalize_sample(_), do: {:error, :invalid_sampler_response}
-
-  def handle_info(_msg, state), do: {:noreply, state}
 
   defp raw_camera_observation?(observation) do
     map_get(observation, :kind) == :visual_observation and
