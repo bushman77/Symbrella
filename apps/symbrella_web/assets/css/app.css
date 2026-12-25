@@ -3,28 +3,90 @@
 @source "../js";
 @source "../../lib/symbrella_web";
 
-/* ---------- Baseline layout: header fixed, footer fixed, messages fill ---------- */
+/* Chat uses a viewport grid, with no fixed/absolute positioning of panes. */
 html, body { height: 100%; margin: 0; }
 
-/* Fallback heights; your JS hooks can overwrite these via CSS vars */
-:root { --hdr: 56px; --ftr: 72px; }
+#chat-root {
+  position: relative;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  height: 100vh;
+  height: 100svh;
+  min-width: 0;
+  overflow: hidden;
+}
 
-/* Chat viewport container */
-#chat-root    { position: relative; height: 100vh; }
+#chat-header { position: relative; z-index: 20; }
 
-/* Pin header/footer to screen edges */
-#chat-header  { position: fixed; top: 0; left: 0; right: 0; z-index: 20; }
-#chat-composer{ position: fixed; bottom: 0; left: 0; right: 0; z-index: 30; }
+#chat-workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
 
-/* Messages fill the space between and scroll independently */
+#chat-workspace.with-camera {
+  grid-template-rows: minmax(0, 28svh) minmax(0, 1fr);
+}
+
+#chat-camera-preview {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  border-bottom: 1px solid rgb(100 116 139 / 0.45);
+}
+
+#chat-camera-viewport {
+  position: relative;
+  display: flex;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+#chat-camera-image { width: 100%; height: 100%; object-fit: contain; }
+
+#chat-conversation {
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
 #messages {
-  position: fixed;
-  left: 0; right: 0;
-  top: var(--hdr);
-  bottom: var(--ftr);
+  position: relative;
+  min-width: 0;
+  min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
 }
+
+#chat-composer { position: relative; min-width: 0; z-index: 1; }
+#chat-input { min-width: 0; max-height: min(240px, 35svh); overflow-y: auto; }
+
+@media (min-width: 768px) {
+  #chat-workspace.with-camera {
+    grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+    grid-template-rows: minmax(0, 1fr);
+  }
+
+  #chat-camera-preview {
+    border-bottom: 0;
+    border-right: 1px solid rgb(100 116 139 / 0.45);
+  }
+}
+
 @keyframes moodping {
   0%   { box-shadow: 0 0 0 0 rgba(99, 102, 241, 0.45); }
   60%  { box-shadow: 0 0 0 6px rgba(99, 102, 241, 0.15); }

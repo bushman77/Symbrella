@@ -12,6 +12,7 @@ defmodule Symbrella.Application do
         consumer_children() ++
         maybe_ml_child() ++
         maybe_camera_child() ++
+        [Brain.Experiment.Runner] ++
         clock_children()
 
     {:ok, supervisor} =

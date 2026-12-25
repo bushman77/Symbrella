@@ -52,10 +52,12 @@ defmodule SymbrellaWeb.HomeLive do
      socket
      |> assign(
        page_title: "Chat",
+       camera_preview?: Brain.Camera.preview_enabled?(),
        draft: "",
        bot_typing: false,
        pending_task: nil,
        pending_user_turn: nil,
+       pending_visual_context: nil,
        cancelled_ref: nil,
        session_id: session_id,
        explain_open?: false,
@@ -75,6 +77,7 @@ defmodule SymbrellaWeb.HomeLive do
 
   @impl true
   def handle_event("send", %{"message" => raw}, socket) do
+    received_at_ms = System.system_time(:millisecond)
     text = sanitize_user_text(raw)
 
     cond do
@@ -86,6 +89,7 @@ defmodule SymbrellaWeb.HomeLive do
 
       true ->
         msg_id = "u-" <> Integer.to_string(System.unique_integer([:positive]))
+        visual_context = BrainRuntime.visual_snapshot(received_at_ms)
 
         msg = %{
           id: msg_id,
@@ -101,6 +105,7 @@ defmodule SymbrellaWeb.HomeLive do
           |> assign(
             draft: "",
             bot_typing: true,
+            pending_visual_context: visual_context,
             pending_user_turn: %{
               id: "turn-" <> Base.encode16(:crypto.strong_rand_bytes(16), case: :lower),
               text: text
@@ -173,8 +178,10 @@ defmodule SymbrellaWeb.HomeLive do
         bot_id = "x-" <> Integer.to_string(System.unique_integer([:positive]))
         bot_text = "(stopped)"
 
-        payload = ChatHTML.explain_payload_for(%{id: bot_id, text: bot_text})
-        stopped = %{id: bot_id, role: :assistant, text: bot_text, mods: MoodBadge.build(%{})}
+        payload = ChatHTML.explain_payload_for(%{id: bot_id, text: bot_text,
+          visual_context: socket.assigns.pending_visual_context})
+        stopped = %{id: bot_id, role: :assistant, text: bot_text,
+          mods: MoodBadge.build(%{}), explain_payload: payload}
 
         ChatHistory.append(socket.assigns.session_id, stopped)
 
@@ -185,6 +192,7 @@ defmodule SymbrellaWeb.HomeLive do
            cancelled_ref: task.ref,
            pending_task: nil,
            pending_user_turn: nil,
+           pending_visual_context: nil,
            message_text_by_id: Map.put(socket.assigns.message_text_by_id, bot_id, bot_text),
            explain_by_id: Map.put(socket.assigns.explain_by_id, bot_id, payload)
          )
@@ -305,6 +313,7 @@ defmodule SymbrellaWeb.HomeLive do
         from: meta || %{},
         senses_selected: senses_selected,
         cognition: cognition,
+        visual_context: socket.assigns.pending_visual_context,
         symbolic_frame: symbolic_frame,
         selected_action: selected_action,
         action_candidates: action_candidates,
@@ -345,6 +354,7 @@ defmodule SymbrellaWeb.HomeLive do
         bot_typing: false,
         pending_task: nil,
         pending_user_turn: nil,
+        pending_visual_context: nil,
         message_text_by_id: Map.put(socket.assigns.message_text_by_id, bot_id, explain_text),
         explain_by_id: Map.put(socket.assigns.explain_by_id, bot_id, explain_payload)
       )
@@ -376,12 +386,14 @@ defmodule SymbrellaWeb.HomeLive do
         bot_id = "e-" <> Integer.to_string(System.unique_integer([:positive]))
         bot_text = "Oops—my brain hit a snag: #{Exception.format_exit(reason)}"
 
-        payload = ChatHTML.explain_payload_for(%{id: bot_id, text: bot_text})
+        payload = ChatHTML.explain_payload_for(%{id: bot_id, text: bot_text,
+          visual_context: socket.assigns.pending_visual_context})
 
         msg = %{
           id: bot_id,
           role: :assistant,
-          text: bot_text
+          text: bot_text,
+          explain_payload: payload
         }
 
         ChatHistory.append(socket.assigns.session_id, msg)
@@ -392,6 +404,7 @@ defmodule SymbrellaWeb.HomeLive do
            bot_typing: false,
            pending_task: nil,
            pending_user_turn: nil,
+           pending_visual_context: nil,
            message_text_by_id: Map.put(socket.assigns.message_text_by_id, bot_id, bot_text),
            explain_by_id: Map.put(socket.assigns.explain_by_id, bot_id, payload)
          )

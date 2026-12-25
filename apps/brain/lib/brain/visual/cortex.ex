@@ -24,10 +24,15 @@ defmodule Brain.Visual.Cortex do
   defstruct enabled?: true,
             telemetry_id: nil,
             sampler: Brain.Visual.LumaSampler,
+            gate: nil,
+            last_method: nil,
             count: 0,
             failure_count: 0,
             last_features: nil,
             last_error: nil,
+            last_failure: nil,
+            consecutive_successes: 0,
+            sensory_history: [],
             last_grid: nil
 
   @doc "Starts a supervised visual cortex; :name can be nil for isolated tests."
@@ -49,8 +54,14 @@ defmodule Brain.Visual.Cortex do
   def status(server \\ __MODULE__), do: safe_call(server, :status)
 
   @doc false
-  def handle_observation(_event, measurements, metadata, %{pid: pid}) when is_pid(pid) do
-    send(pid, {:visual_observation, measurements, metadata})
+  def handle_observation(_event, measurements, metadata, %{pid: pid, gate: gate})
+      when is_pid(pid) do
+    if :atomics.compare_exchange(gate, 1, 0, 1) == :ok do
+      send(pid, {:visual_observation, measurements, metadata})
+    else
+      :atomics.add_get(gate, 2, 1)
+    end
+
     :ok
   end
 
@@ -61,12 +72,13 @@ defmodule Brain.Visual.Cortex do
     state = %__MODULE__{
       enabled?: Keyword.get(opts, :enabled?, true) == true,
       sampler: Keyword.get(opts, :sampler, Brain.Visual.LumaSampler),
+      gate: :atomics.new(2, signed: false),
       telemetry_id: "brain-visual-cortex-#{System.unique_integer([:positive])}"
     }
 
     if state.enabled? do
       :ok = :telemetry.attach(state.telemetry_id, @observation_event,
-        &__MODULE__.handle_observation/4, %{pid: self()})
+        &__MODULE__.handle_observation/4, %{pid: self(), gate: state.gate})
     end
 
     {:ok, state}
@@ -89,46 +101,96 @@ defmodule Brain.Visual.Cortex do
        enabled?: state.enabled?,
        count: state.count,
        failure_count: state.failure_count,
+       dropped_count: :atomics.get(state.gate, 2),
        last_features: state.last_features,
-       last_error: state.last_error
+       last_error: state.last_error,
+       last_failure: state.last_failure,
+       consecutive_successes: state.consecutive_successes,
+       sensory_baseline: Brain.Visual.Baseline.summarize(state.sensory_history)
      }, state}
   end
 
   @impl true
   def handle_info({:visual_observation, _measurements, observation}, state)
       when is_map(observation) do
-    if raw_camera_observation?(observation) do
-      path = map_get(observation, :frame_path)
-
-      case safely_sample(state.sampler, path) do
-        {:ok, pixels} when is_binary(pixels) and byte_size(pixels) == @pixel_count ->
-          {features, state} = extract_features(observation, pixels, state)
-          Brain.Blackboard.publish(features)
-
-          :telemetry.execute(@features_event,
-            %{
-              count: state.count,
-              mean_luminance: features.mean_luminance,
-              change_fraction: features.change_fraction || 0.0
-            }, features)
-
-          {:noreply, state}
-
-        {:ok, _} ->
-          {:noreply, record_failure(state, :invalid_sample_size, path)}
-
-        {:error, reason} ->
-          {:noreply, record_failure(state, reason, path)}
-
-        _ ->
-          {:noreply, record_failure(state, :invalid_sampler_response, path)}
+    # Only one observation may wait or decode at a time. Release admission
+    # before emitting the completed feature event.
+    result =
+      try do
+        if raw_camera_observation?(observation) do
+          sample_observation(state.sampler, observation, map_get(observation, :frame_path))
+        else
+          :ignored
+        end
+      after
+        :atomics.put(state.gate, 1, 0)
       end
-    else
-      {:noreply, state}
+
+    case result do
+      {:ok, pixels, method, extra} ->
+        {features, state} = extract_features(observation, pixels, state, method, extra)
+        Brain.Blackboard.publish(features)
+
+        :telemetry.execute(@features_event,
+          %{count: state.count, mean_luminance: features.mean_luminance,
+            change_fraction: features.change_fraction || 0.0}, features)
+
+        {:noreply, state}
+
+      {:error, reason} ->
+        {:noreply, record_failure(state, reason, map_get(observation, :frame_path))}
+
+      :ignored ->
+        {:noreply, state}
     end
   end
 
   def handle_info(_msg, state), do: {:noreply, state}
+
+  # Match camera provenance before decoding. The private snapshot remains
+  # immutable even if latest.jpg is replaced during external processing.
+  defp sample_observation(sampler, observation, path) do
+    case map_get(observation, :frame_sha256) do
+      nil ->
+        if sampler == Brain.Visual.OpenCVAdapter,
+          do: {:error, :missing_frame_digest},
+          else: normalize_sample(safely_sample(sampler, path))
+
+      digest when is_binary(digest) ->
+        with {:ok, %File.Stat{size: size}} when size > 0 and size <= 8_388_608 <- File.stat(path),
+             {:ok, bytes} when byte_size(bytes) == size <- File.read(path),
+             true <- Base.encode16(:crypto.hash(:sha256, bytes), case: :lower) == digest do
+          snapshot = path <> ".sample.#{System.unique_integer([:positive, :monotonic])}.jpg"
+
+          case File.write(snapshot, bytes, [:binary, :exclusive]) do
+            :ok ->
+              try do
+                normalize_sample(safely_sample(sampler, snapshot))
+              after
+                File.rm(snapshot)
+              end
+            {:error, reason} -> {:error, {:snapshot_write, reason}}
+          end
+        else
+          _ -> {:error, :stale_or_invalid_frame}
+        end
+
+      _ ->
+        {:error, :invalid_frame_digest}
+    end
+  end
+
+  defp normalize_sample({:ok, pixels}) when is_binary(pixels) and byte_size(pixels) == @pixel_count,
+    do: {:ok, pixels, :grayscale_8x8, %{}}
+
+  defp normalize_sample({:ok, %{grid: pixels, method: method, features: extra}})
+       when is_binary(pixels) and byte_size(pixels) == @pixel_count and
+              method in [:opencv_v1, :grayscale_8x8] and is_map(extra),
+    do: {:ok, pixels, method, extra}
+
+  defp normalize_sample({:ok, _}), do: {:error, :invalid_sample_size}
+  defp normalize_sample({:error, reason}), do: {:error, reason}
+  defp normalize_sample(_), do: {:error, :invalid_sampler_response}
 
   defp raw_camera_observation?(observation) do
     map_get(observation, :kind) == :visual_observation and
@@ -138,15 +200,19 @@ defmodule Brain.Visual.Cortex do
       is_binary(map_get(observation, :frame_path))
   end
 
-  defp extract_features(observation, pixels, state) do
+  defp extract_features(observation, pixels, state, method, extra) do
     grid = :binary.bin_to_list(pixels)
     mean = Float.round(Enum.sum(grid) / (@pixel_count * 255), 4)
-    change = frame_change(grid, state.last_grid)
+    change =
+      if state.last_method == method, do: frame_change(grid, state.last_grid), else: nil
 
     features = %{
       kind: :visual_features,
       source: :camera,
-      method: :grayscale_8x8,
+      method: method,
+      frame_id: map_get(observation, :frame_id),
+      frame_sha256: map_get(observation, :frame_sha256),
+      sensory_metrics: extra,
       frame_path: map_get(observation, :frame_path),
       observed_at_ms: map_get(observation, :observed_at_ms),
       analyzed_at_ms: System.system_time(:millisecond),
@@ -171,6 +237,9 @@ defmodule Brain.Visual.Cortex do
        count: state.count + 1,
        last_features: features,
        last_error: nil,
+       consecutive_successes: state.consecutive_successes + 1,
+       sensory_history: Brain.Visual.Baseline.append(state.sensory_history, features),
+       last_method: method,
        last_grid: grid}}
   end
 
@@ -201,7 +270,9 @@ defmodule Brain.Visual.Cortex do
 
     %{state |
       failure_count: state.failure_count + 1,
-      last_error: error}
+      last_error: error,
+      last_failure: Map.delete(error, :frame_path),
+      consecutive_successes: 0}
   end
 
   defp safely_sample(sampler, path) do
@@ -222,20 +293,22 @@ defmodule Brain.Visual.Cortex do
   defp safe_call(server, message) when is_atom(server) do
     case Process.whereis(server) do
       nil -> {:error, :not_started}
-      _ -> GenServer.call(server, message)
+      _ -> GenServer.call(server, message, 12_000)
     end
   catch
     :exit, {:noproc, _} -> {:error, :not_started}
+    :exit, {:timeout, _} -> {:error, :busy}
   end
 
   defp safe_call(server, message) when is_pid(server) do
     if Process.alive?(server) do
-      GenServer.call(server, message)
+      GenServer.call(server, message, 12_000)
     else
       {:error, :not_started}
     end
   catch
     :exit, {:noproc, _} -> {:error, :not_started}
+    :exit, {:timeout, _} -> {:error, :busy}
   end
 
   defp normalize_opts(opts) when is_list(opts), do: opts

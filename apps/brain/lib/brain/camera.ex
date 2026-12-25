@@ -11,6 +11,8 @@ defmodule Brain.Camera do
   use GenServer
   require Logger
 
+  alias Brain.Camera.PreviewStream
+
   @defaults [
     enabled?: false,
     ffmpeg: "ffmpeg",
@@ -36,12 +38,25 @@ defmodule Brain.Camera do
             last_error: nil,
             capture_count: 0,
             failure_count: 0,
-            timer_ref: nil
+            timer_ref: nil,
+            preview?: false,
+            stream_port: nil,
+            stream_buffer: <<>>,
+            stream_started_ms: nil
 
   # ── Public API ────────────────────────────────────────────────────────────
 
   def start_link(opts \\ []) do
     GenServer.start_link(__MODULE__, opts, name: __MODULE__)
+  end
+
+  @doc "Read the newest fresh preview JPEG without blocking the camera process."
+  def preview, do: PreviewStream.latest()
+
+  def preview_enabled? do
+    opts = Application.get_env(:brain, __MODULE__, []) |> to_keyword()
+    truthy?(Keyword.get(opts, :enabled?, false)) and
+      truthy?(Keyword.get(opts, :preview?, false))
   end
 
   def latest do
@@ -67,7 +82,14 @@ defmodule Brain.Camera do
 
     state =
       if state.enabled do
-        schedule_capture(state, 0)
+        if state.preview? do
+          PreviewStream.create_table()
+          send(self(), :stream_connect)
+          Process.send_after(self(), :stream_watchdog, 3_000)
+          schedule_capture(state, state.interval_ms)
+        else
+          schedule_capture(state, 0)
+        end
       else
         state
       end
@@ -95,17 +117,111 @@ defmodule Brain.Camera do
     {:noreply, schedule_capture(state, state.interval_ms)}
   end
 
+  # ── Shared preview transport ────────────────────────────────────────────
+
+  def handle_info(:stream_connect, %{preview?: true, stream_port: nil} = state) do
+    case PreviewStream.open(state.ffmpeg, state.source) do
+      {:ok, port} ->
+        {:noreply, %{state | stream_port: port, stream_buffer: <<>>,
+                            stream_started_ms: System.monotonic_time(:millisecond)}}
+      {:error, _reason} ->
+        Process.send_after(self(), :stream_connect, 1_000)
+        {:noreply, state}
+    end
+  end
+
+  def handle_info({port, {:data, chunk}}, %{stream_port: port} = state) when is_port(port) do
+    case PreviewStream.feed(state.stream_buffer, chunk) do
+      {:ok, frames, remainder} ->
+        case List.last(frames) do
+          nil -> :ok
+          jpeg -> PreviewStream.put(jpeg)
+        end
+        {:noreply, %{state | stream_buffer: remainder}}
+      {:error, _reason} ->
+        {:noreply, reconnect_stream(state)}
+    end
+  end
+
+  def handle_info({port, {:exit_status, _}}, %{stream_port: port} = state) when is_port(port),
+    do: {:noreply, reconnect_stream(state)}
+
+  def handle_info(:stream_watchdog, %{preview?: true} = state) do
+    state =
+      if is_port(state.stream_port) and
+           System.monotonic_time(:millisecond) - state.stream_started_ms > 10_000 and
+           match?({:error, _}, PreviewStream.latest()) do
+        reconnect_stream(state)
+      else
+        state
+      end
+
+    Process.send_after(self(), :stream_watchdog, 3_000)
+    {:noreply, state}
+  end
+
+  def handle_info(_message, state), do: {:noreply, state}
+
+  @impl true
+  def terminate(_reason, state) do
+    PreviewStream.close(state.stream_port)
+    :ok
+  end
+
+  defp reconnect_stream(state) do
+    PreviewStream.close(state.stream_port)
+    PreviewStream.clear()
+    Process.send_after(self(), :stream_connect, 1_000)
+    %{state | stream_port: nil, stream_buffer: <<>>, stream_started_ms: nil}
+  end
+
   # ── Capture pipeline ───────────────────────────────────────────────────────
+
+  # The stream owns the only upstream connection in preview mode. Existing
+  # periodic sensory capture samples its latest frame and keeps P-062 semantics.
+  defp capture_frame(%{preview?: true} = state) do
+    started_at = System.monotonic_time(:millisecond)
+    temporary = state.output_path <> ".#{System.unique_integer([:positive, :monotonic])}.jpg"
+
+    try do
+      with {:ok, jpeg} <- PreviewStream.latest(),
+           :ok <- File.write(temporary, jpeg, [:binary, :exclusive]),
+           {:ok, digest} <- publish_capture(temporary, state.output_path) do
+        duration_ms = System.monotonic_time(:millisecond) - started_at
+        handle_capture_result(state, 0, "", duration_ms, digest)
+      else
+        {:error, reason} ->
+          duration_ms = System.monotonic_time(:millisecond) - started_at
+          handle_capture_error(state, reason, "", duration_ms)
+      end
+    after
+      File.rm(temporary)
+    end
+  end
 
   defp capture_frame(state) do
     started_at = System.monotonic_time(:millisecond)
 
     case build_ffmpeg_args(state) do
       {:ok, args} ->
-        {output, status} = run_capture_command(state.ffmpeg, args, state.timeout_ms)
-        duration_ms = System.monotonic_time(:millisecond) - started_at
+        temporary = state.output_path <> ".#{System.unique_integer([:positive, :monotonic])}.jpg"
 
-        handle_capture_result(state, status, output, duration_ms)
+        try do
+          args = List.replace_at(args, -1, temporary)
+          {output, status} = run_capture_command(state.ffmpeg, args, state.timeout_ms)
+          duration_ms = System.monotonic_time(:millisecond) - started_at
+
+          if status == 0 do
+            case publish_capture(temporary, state.output_path) do
+              {:ok, digest} -> handle_capture_result(state, 0, output, duration_ms, digest)
+              {:error, reason} -> handle_capture_error(state, reason, output, duration_ms)
+            end
+          else
+            handle_capture_result(state, status, output, duration_ms, nil)
+          end
+        after
+          File.rm(temporary)
+        end
 
       {:error, reason} ->
         duration_ms = System.monotonic_time(:millisecond) - started_at
@@ -113,10 +229,26 @@ defmodule Brain.Camera do
     end
   end
 
-  defp handle_capture_result(state, 0, output, duration_ms) do
+  # Never publish an old JPEG after a failed capture.
+  defp publish_capture(temporary, destination) do
+    with {:ok, %File.Stat{size: size}} when size > 0 and size <= 8_388_608 <- File.stat(temporary),
+         {:ok, bytes} when byte_size(bytes) == size <- File.read(temporary),
+         :ok <- File.rename(temporary, destination) do
+      {:ok, Base.encode16(:crypto.hash(:sha256, bytes), case: :lower)}
+    else
+      {:error, reason} -> {:error, {:publish_capture, reason}}
+      _ -> {:error, :invalid_capture_size}
+    end
+  end
+
+  defp handle_capture_result(state, 0, output, duration_ms, digest) do
     case File.stat(state.output_path) do
       {:ok, %File.Stat{size: size}} when size > 0 ->
-        frame = frame_metadata(state, size, duration_ms)
+        frame =
+          frame_metadata(state, size, duration_ms)
+          |> Map.put(:frame_id, System.unique_integer([:positive, :monotonic]))
+          |> Map.put(:sha256, digest)
+          |> Map.put(:dimensions_status, :configured)
 
         emit(
           [:brain, :camera, :frame],
@@ -145,11 +277,11 @@ defmodule Brain.Camera do
     end
   end
 
-  defp handle_capture_result(state, 124, output, duration_ms) do
+  defp handle_capture_result(state, 124, output, duration_ms, _digest) do
     handle_capture_error(state, :timeout, output, duration_ms)
   end
 
-  defp handle_capture_result(state, status, output, duration_ms) do
+  defp handle_capture_result(state, status, output, duration_ms, _digest) do
     handle_capture_error(state, {:ffmpeg_exit, status}, output, duration_ms)
   end
 
@@ -268,6 +400,7 @@ defmodule Brain.Camera do
   defp status_map(state) do
     %{
       enabled?: state.enabled,
+      preview?: state.preview?,
       source: source_metadata(state.source),
       input_format: state.input_format,
       video_size: state.video_size,
@@ -289,6 +422,7 @@ defmodule Brain.Camera do
 
     %__MODULE__{
       enabled: truthy?(Keyword.get(config, :enabled?, false)),
+      preview?: truthy?(Keyword.get(config, :preview?, false)),
       ffmpeg: Keyword.get(config, :ffmpeg, "ffmpeg"),
       source: Keyword.get(config, :source, {:v4l2, "/dev/video1"}),
       input_format: Keyword.get(config, :input_format, "yuyv422"),

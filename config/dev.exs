@@ -73,6 +73,7 @@ camera_url =
 
 config :brain, Brain.Camera,
   enabled?: camera_url != "",
+  preview?: camera_url != "" and System.get_env("SYMBRELLA_CAMERA_PREVIEW") in ["1", "true", "yes"],
   ffmpeg: "ffmpeg",
   source: {:mjpeg_url, camera_url},
   input_format: "mjpeg",
@@ -81,6 +82,14 @@ config :brain, Brain.Camera,
   output_path: "priv/latest.jpg",
   timeout_ms: 11_000,
   loglevel: "warning"
+
+# OpenCV is opt-in; existing FFmpeg sampler remains the default.
+config :brain, Brain.Visual.Cortex,
+  sampler:
+    if(System.get_env("SYMBRELLA_VISION_OPENCV") in ["1", "true", "yes"],
+      do: Brain.Visual.OpenCVAdapter,
+      else: Brain.Visual.LumaSampler
+    )
 
 config :brain, Brain.MoodCore,
   clock: :cycle,

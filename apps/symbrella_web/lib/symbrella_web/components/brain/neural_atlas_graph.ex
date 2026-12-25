@@ -28,7 +28,8 @@ defmodule SymbrellaWeb.Components.Brain.NeuralAtlasGraph do
     atl: {645, 120},
     pmtg: {790, 195},
     temporal: {897, 322},
-    cerebellum: {897, 527}
+    cerebellum: {897, 527},
+    visual_cortex: {915, 90}
   }
 
   @doc "Stable graph coordinates, with deterministic fallback positions for new regions."

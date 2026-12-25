@@ -38,6 +38,12 @@ defmodule SymbrellaWeb.BrainReport do
 
     wm_snapshot = runtime.wm_snapshot()
     region_snapshot = runtime.region_snapshot(region)
+    visual =
+      cond do
+        region == :visual_cortex -> region_snapshot
+        function_exported?(runtime, :visual_snapshot, 0) -> runtime.visual_snapshot()
+        true -> %{sensory_status: :unavailable}
+      end
 
     sections = [
       {"Selected region", region},
@@ -48,6 +54,7 @@ defmodule SymbrellaWeb.BrainReport do
       {"Self-portrait", runtime.self_portrait_snapshot()},
       {"Working memory", wm_snapshot},
       {"Conversational attention", conversational_attention(wm_snapshot)},
+      {"Visual sensory telemetry (read-only)", visual},
       {"Selected region snapshot", region_snapshot},
       {"Hippocampal relevance ranking (active vs legacy)", relevance_shadow(region, region_snapshot)},
       {"Selected region process status", runtime.region_status(region)},

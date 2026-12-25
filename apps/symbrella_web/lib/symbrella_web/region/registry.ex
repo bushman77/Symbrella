@@ -24,7 +24,8 @@ defmodule SymbrellaWeb.Region.Registry do
     SymbrellaWeb.Region.Hippocampus,
     SymbrellaWeb.Region.Pmtg,
     SymbrellaWeb.Region.Atl,
-    SymbrellaWeb.Region.Salience
+    SymbrellaWeb.Region.Salience,
+    SymbrellaWeb.Region.VisualCortex
   ]
 
   @shape_defaults %{
@@ -60,6 +61,14 @@ defmodule SymbrellaWeb.Region.Registry do
 
   # Registry-owned meta. These values override module-provided meta (if any).
   @meta_by_key %{
+    visual_cortex: %{
+      subtitle: "Primary Visual Sensory Features",
+      desc: "Read-only diagnostics for pixel-derived brightness, contrast, color, edges and change. No object identity, semantic interpretation, or cognitive admission.",
+      modules: [Brain.Visual.Cortex, Brain.Visual.OpenCVAdapter, Brain.Visual.LumaSampler],
+      telemetry: [[:brain, :visual, :features], [:brain, :visual, :error]],
+      related: [],
+      config_examples: ["SYMBRELLA_VISION_OPENCV=1"]
+    },
     lifg: %{
       related: [:pmtg, :atl, :acc],
       subtitle: "Competitive Sense Selection",
@@ -298,7 +307,8 @@ defmodule SymbrellaWeb.Region.Registry do
     frontal: "Frontal",
     temporal: "Temporal",
     prefrontal: "Prefrontal",
-    salience: "Salience"
+    salience: "Salience",
+    visual_cortex: "Visual Cortex"
   }
 
   @doc """
@@ -338,7 +348,8 @@ defmodule SymbrellaWeb.Region.Registry do
     frontal: Brain.Frontal,
     prefrontal: Brain.Prefrontal,
     temporal: Brain.Temporal,
-    salience: Brain.Salience
+    salience: Brain.Salience,
+    visual_cortex: Brain.Visual.Cortex
   }
 
   @doc """

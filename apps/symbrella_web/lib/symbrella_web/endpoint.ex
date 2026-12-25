@@ -40,7 +40,9 @@ defmodule SymbrellaWeb.Endpoint do
     cookie_key: "request_logger"
 
   plug Plug.RequestId
-  plug Plug.Telemetry, event_prefix: [:phoenix, :endpoint]
+  plug Plug.Telemetry,
+    event_prefix: [:phoenix, :endpoint],
+    log: {__MODULE__, :request_log_level, []}
 
   plug Plug.Parsers,
     parsers: [:urlencoded, :multipart, :json],
@@ -51,4 +53,11 @@ defmodule SymbrellaWeb.Endpoint do
   plug Plug.Head
   plug Plug.Session, @session_options
   plug SymbrellaWeb.Router
+
+  @doc false
+  def request_log_level(%{method: "GET", path_info: ["camera", "preview.jpg"], status: status})
+      when is_integer(status) and status >= 400, do: :warning
+
+  def request_log_level(%{method: "GET", path_info: ["camera", "preview.jpg"]}), do: false
+  def request_log_level(_conn), do: :info
 end

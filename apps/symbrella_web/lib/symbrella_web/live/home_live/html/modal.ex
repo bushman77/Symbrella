@@ -25,6 +25,8 @@ defmodule SymbrellaWeb.HomeLive.HTML.Modal do
     ~H"""
     <% p = normalize_payload(@payload) %>
     <% sections = pget(p, :sections, []) || [] %>
+    <% sections = if Enum.any?(sections, &(pget(&1, :key) in [:visual_sensory_context, "visual_sensory_context"])),
+      do: sections, else: sections ++ [SymbrellaWeb.VisualTelemetry.explain_section(nil)] %>
 
     <div
       :if={@open?}
@@ -55,6 +57,7 @@ defmodule SymbrellaWeb.HomeLive.HTML.Modal do
             <div class="grid w-full min-w-0 max-w-full grid-cols-1 gap-3">
               <div
                 :for={sec <- sections}
+                data-explain-section={sec[:key]}
                 class="w-full min-w-0 max-w-full rounded-2xl border border-slate-200 bg-slate-50 p-3 [overflow-wrap:anywhere]"
               >
                 <div class="flex min-w-0 items-start justify-between gap-3">
@@ -180,6 +183,12 @@ defmodule SymbrellaWeb.HomeLive.HTML.Modal do
       |> maybe_add_similar_terms_section(bullets)
       |> maybe_add_antonyms_section(bullets)
       |> maybe_add_message_section(main)
+
+    sections =
+      case pget(message, :visual_context) do
+        %{} = snapshot -> sections ++ [SymbrellaWeb.VisualTelemetry.explain_section(snapshot)]
+        _ -> sections
+      end
 
     %{
       title: "Explain",

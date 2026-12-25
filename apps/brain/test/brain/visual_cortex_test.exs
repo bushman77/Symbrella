@@ -92,6 +92,42 @@ defmodule Brain.Visual.CortexTest do
     assert Cortex.latest(cortex) == nil
   end
 
+  test "historical failure survives recovery and successful streak restarts" do
+    pixels = :binary.copy(<<128>>, 64)
+    {:ok, frames} = start_supervised({Agent, fn ->
+      [{:ok, pixels}, {:ok, pixels}, {:error, :frame_unavailable}, {:ok, pixels}]
+    end})
+    sampler = fn _ ->
+      Agent.get_and_update(frames, fn [next | rest] -> {next, rest} end)
+    end
+    {:ok, cortex} = start_supervised({Cortex, name: nil, sampler: sampler})
+    observation = %{kind: :visual_observation, source: :camera, decoder: :none,
+      decoded?: false, frame_path: "priv/latest.jpg", observed_at_ms: 100}
+
+    for id <- 1..2 do
+      send(cortex, {:visual_observation, %{}, Map.put(observation, :frame_id, id)})
+      assert Cortex.status(cortex).consecutive_successes == id
+    end
+
+    send(cortex, {:visual_observation, %{}, Map.put(observation, :frame_id, 3)})
+    failed = Cortex.status(cortex)
+    assert failed.failure_count == 1
+    assert failed.consecutive_successes == 0
+    assert failed.last_error.reason == :frame_unavailable
+    assert failed.last_failure.reason == :frame_unavailable
+    assert failed.sensory_baseline.sample_count == 2
+
+    send(cortex, {:visual_observation, %{}, Map.put(observation, :frame_id, 4)})
+    recovered = Cortex.status(cortex)
+    assert recovered.count == 3
+    assert recovered.failure_count == 1
+    assert recovered.consecutive_successes == 1
+    assert recovered.last_error == nil
+    assert recovered.last_failure == failed.last_failure
+    refute Map.has_key?(recovered.last_failure, :frame_path)
+    assert recovered.sensory_baseline.sample_count == 3
+  end
+
   test "sampling errors do not claim visual understanding or crash the cortex" do
     error_id = "visual-cortex-errors-#{System.unique_integer([:positive])}"
 
